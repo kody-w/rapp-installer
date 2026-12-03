@@ -1829,13 +1829,51 @@ def _auto_install(package):
     _failed_installs.add(package)
     return False
 
+_agent_file_cache = {}
+_agent_cache_lock = threading.Lock()
+
+
+def _invalidate_agent_cache(filepath=None):
+    with _agent_cache_lock:
+        if filepath is None:
+            _agent_file_cache.clear()
+        else:
+            _agent_file_cache.pop(filepath, None)
+
+
 def load_agents():
     agents = {}
     pattern = os.path.join(AGENTS_PATH, "*_agent.py")
     files = sorted(glob.glob(pattern))
+    files_set = set(files)
+
+    with _agent_cache_lock:
+        for gone in [k for k in _agent_file_cache if k not in files_set]:
+            _agent_file_cache.pop(gone, None)
 
     for filepath in files:
-        loaded = _load_agent_from_file(filepath)
+        try:
+            st = os.stat(filepath)
+            cache_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            cache_sig = None
+
+        loaded = None
+        if cache_sig is not None:
+            with _agent_cache_lock:
+                cached = _agent_file_cache.get(filepath)
+                if cached and cached[0] == cache_sig:
+                    loaded = cached[1]
+
+        if loaded is None:
+            loaded = _load_agent_from_file(filepath)
+            if cache_sig is not None and loaded:
+                with _agent_cache_lock:
+                    _agent_file_cache[filepath] = (cache_sig, loaded)
+            elif cache_sig is not None:
+                with _agent_cache_lock:
+                    _agent_file_cache.pop(filepath, None)
+
         for name, instance in loaded.items():
             if name in agents:
                 _quarantine_agent(
@@ -1870,10 +1908,11 @@ _STREAM_INTERRUPTED_USER_MSG = (
 )
 
 
-def call_copilot(messages, tools=None):
+def call_copilot(messages, tools=None, model_override=None):
     """Call the Copilot chat completions API."""
     copilot_token, endpoint = get_copilot_token()
-    
+    active_model = (model_override or "").strip() or MODEL
+
     url = f"{endpoint}/chat/completions"
     headers = {
         "Authorization": f"Bearer {copilot_token}",
@@ -1882,15 +1921,15 @@ def call_copilot(messages, tools=None):
         "Copilot-Integration-Id": "vscode-chat",
     }
     body = {
-        "model": MODEL,
+        "model": active_model,
         "messages": messages,
     }
     if tools:
         body["tools"] = tools
-        if MODEL not in _NO_TOOL_CHOICE_MODELS:
+        if active_model not in _NO_TOOL_CHOICE_MODELS:
             body["tool_choice"] = "auto"
 
-    print(f"[brainstem] API call: model={MODEL}, tools={len(tools) if tools else 0}, tool_choice={body.get('tool_choice', 'NONE')}")
+    print(f"[brainstem] API call: model={active_model}, tools={len(tools) if tools else 0}, tool_choice={body.get('tool_choice', 'NONE')}")
 
     # (connect, read) timeouts: fail fast if we can't even reach the endpoint, but
     # give a long generation room to finish. A single read timeout is often a
@@ -1899,12 +1938,12 @@ def call_copilot(messages, tools=None):
     try:
         resp = requests.post(url, headers=headers, json=body, timeout=(10, 120))
     except requests.exceptions.Timeout:
-        _tlog("api.timeout_retry", {"model": MODEL}, level="warn")
+        _tlog("api.timeout_retry", {"model": active_model}, level="warn")
         print("[brainstem] Copilot request timed out — retrying once")
         try:
             resp = requests.post(url, headers=headers, json=body, timeout=(10, 120))
         except requests.exceptions.Timeout as e:
-            _tlog("api.timeout", {"model": MODEL, "detail": str(e)[:300]}, level="error")
+            _tlog("api.timeout", {"model": active_model, "detail": str(e)[:300]}, level="error")
             print(f"[brainstem] Copilot request timed out again, giving up: {e}")
             raise RuntimeError(_TIMEOUT_USER_MSG)
 
@@ -1914,7 +1953,7 @@ def call_copilot(messages, tools=None):
     # /chat self-heals instead of returning the same error for the token's whole
     # remaining lifetime (~25 min).
     if resp.status_code == 401:
-        _tlog("api.token_rejected_401", {"model": MODEL}, level="warn")
+        _tlog("api.token_rejected_401", {"model": active_model}, level="warn")
         print("[brainstem] Copilot token rejected (401) — refreshing once and retrying")
         _invalidate_copilot_token()
         try:
@@ -1927,13 +1966,13 @@ def call_copilot(messages, tools=None):
 
     if resp.status_code != 200:
         error_detail = resp.text[:500] if resp.text else "No details"
-        _tlog("api.error", {"model": MODEL, "status": resp.status_code, "detail": error_detail[:300]}, level="error")
-        print(f"[brainstem] API error {resp.status_code} with model '{MODEL}': {error_detail}")
+        _tlog("api.error", {"model": active_model, "status": resp.status_code, "detail": error_detail[:300]}, level="error")
+        print(f"[brainstem] API error {resp.status_code} with model '{active_model}': {error_detail}")
         # On 400/429/5xx, cycle through other available models before giving up
         if resp.status_code in (400, 429, 500, 502, 503):
-            tried = {MODEL}
+            tried = {active_model}
             fallback_ids = [m["id"] for m in AVAILABLE_MODELS
-                            if m["id"] != MODEL and m.get("available", True)]
+                            if m["id"] != active_model and m.get("available", True)]
             # Try the universal gpt-4o safety net first.
             if _SAFETY_NET_MODEL in fallback_ids:
                 fallback_ids.remove(_SAFETY_NET_MODEL)
@@ -2264,6 +2303,10 @@ def chat():
     if not user_input:
         return jsonify({"error": "user_input is required"}), 400
 
+    worker_mode = bool(data.get("worker", False))
+    req_model = data.get("model")
+    req_model = req_model.strip() if isinstance(req_model, str) and req_model.strip() else None
+
     _tlog("chat.request", {"session_id": session_id, "input_len": len(user_input), "history_len": len(history)})
 
     try:
@@ -2272,22 +2315,24 @@ def chat():
         # Build tools per-agent so one agent with malformed metadata is skipped
         # (and just not offered to the model) instead of 500-ing every /chat request.
         tools = []
-        for a in agents.values():
-            try:
-                tools.append(a.to_tool())
-            except Exception as e:
-                print(f"[brainstem] Skipping agent with bad metadata ({getattr(a, 'name', '?')}): {e}")
+        if not worker_mode:
+            for a in agents.values():
+                try:
+                    tools.append(a.to_tool())
+                except Exception as e:
+                    print(f"[brainstem] Skipping agent with bad metadata ({getattr(a, 'name', '?')}): {e}")
         tools = tools or None
 
         # ── Collect system context from any agent that provides it ──
         extra_context = ""
-        for agent in agents.values():
-            try:
-                ctx = agent.system_context()
-                if ctx:
-                    extra_context += "\n" + ctx
-            except Exception as e:
-                print(f"[brainstem] system_context failed for {agent.name}: {e}")
+        if not worker_mode:
+            for agent in agents.values():
+                try:
+                    ctx = agent.system_context()
+                    if ctx:
+                        extra_context += "\n" + ctx
+                except Exception as e:
+                    print(f"[brainstem] system_context failed for {agent.name}: {e}")
 
         system_content = soul + extra_context
         if VOICE_MODE:
@@ -2298,10 +2343,14 @@ def chat():
         messages.append({"role": "user", "content": user_input})
 
         all_logs = []
-        responded_model = MODEL
+        responded_model = req_model or MODEL
         # Up to 3 tool-call rounds
         for _ in range(3):
-            response, responded_model = call_copilot(messages, tools=tools)
+            response, responded_model = (
+                call_copilot(messages, tools=tools, model_override=req_model)
+                if req_model
+                else call_copilot(messages, tools=tools)
+            )
             choice   = response["choices"][0]
             msg      = choice["message"]
             finish   = choice.get("finish_reason", "")
@@ -2325,7 +2374,11 @@ def chat():
         if msg.get("tool_calls"):
             reply = ""
             try:
-                final_response, responded_model = call_copilot(messages, tools=None)
+                final_response, responded_model = (
+                    call_copilot(messages, tools=None, model_override=req_model)
+                    if req_model
+                    else call_copilot(messages, tools=None)
+                )
                 final_reply = (
                     final_response["choices"][0]["message"].get("content") or ""
                 ).strip()
@@ -2346,7 +2399,7 @@ def chat():
             # when call_copilot's fallback loop had to switch models, so clients
             # can show "answered by X" instead of silently misattributing it.
             "model": responded_model,
-            "requested_model": MODEL,
+            "requested_model": req_model or MODEL,
         }
         
         if VOICE_MODE and "|||VOICE|||" in reply:
@@ -3029,6 +3082,7 @@ def agents_delete(filename):
     filepath = os.path.join(AGENTS_PATH, safe_name)
     if os.path.exists(filepath):
         os.remove(filepath)
+        _invalidate_agent_cache(filepath)
         # Reload agents so memory drops it
         try:
             load_agents()
@@ -3078,6 +3132,7 @@ def agents_import():
         with open(filepath, "rb") as existing_file:
             previous_payload = existing_file.read()
     _atomic_write_bytes(filepath, payload)
+    _invalidate_agent_cache(filepath)
 
     # load_agents() swallows per-file errors (returns {} for a broken file), so it
     # can't tell us whether THIS upload actually works. Load just this file and report
@@ -3091,6 +3146,7 @@ def agents_import():
     if not loaded:
         if previous_payload is not None:
             _atomic_write_bytes(filepath, previous_payload)
+            _invalidate_agent_cache(filepath)
             load_agents()
             return jsonify({
                 "error": (
@@ -3112,6 +3168,7 @@ def agents_import():
             os.remove(filepath)
         else:
             _atomic_write_bytes(filepath, previous_payload)
+        _invalidate_agent_cache(filepath)
         load_agents()
         return jsonify({
             "error": (
