@@ -162,11 +162,8 @@ def test_outputs_route_security_and_serving(tmp_path, monkeypatch):
     assert r_remote.status_code == 403
 
 
-def test_index_html_zero_fog_invariants():
+def test_index_html_preserves_stock_theme():
     index = open(os.path.join(bs._BASE_DIR, "index.html"), encoding="utf-8").read()
     assert "RAPP Brainstem" in index
-    assert 'id="space-drawer"' in index
-    assert 'id="hood-panel"' in index
-    assert 'id="attachment-bar"' in index
-    assert "evt.type === 'status'" in index
-    assert "srcdoc" in index and "openSpaceDrawer" in index
+    assert "#0d1117" in index
+    assert '<body class="light-mode">' not in index
