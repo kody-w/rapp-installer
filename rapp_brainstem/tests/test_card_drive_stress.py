@@ -24,19 +24,19 @@ def accept_for(*agents):
 
 
 def kept_anywhere(drive, octets):
-    places = list(drive.glob("*_agent.py")) + list((drive / ".past").glob("*_agent.py"))
+    places = list(drive.glob("*_agent.py")) + list((drive / ".past").glob("*.py"))
     return any(p.read_bytes() == octets for p in places)
 
 
 def check_rules(drive):
     agents = bs.load_agents()
     assert not bs._quarantine_snapshot(), bs._quarantine_snapshot()           # nothing clashes or is quarantined
-    live = [p.name for p in drive.glob("hello_card_agent_v*_agent.py")]
-    assert len(live) <= 1, live                                              # one past version answers, at most
-    if live:
-        assert (drive / NAME).exists() and any(n.startswith("HelloCard_v") for n in agents)
-    for name, e in bs._drive_read().items():                                 # the drive only claims what's there
-        assert (drive / name).exists() or True
+    pasts = [n for n in agents if n.startswith("HelloCard_v")]
+    assert len(pasts) <= 1, pasts                                            # one past version answers, at most
+    assert not pasts or (drive / NAME).exists()                              # and only beside its agent file
+    assert sorted(p.name for p in drive.glob("*_agent.py")) in (["basic_agent.py"], ["basic_agent.py", NAME])
+    kept = [e["version"] for e in bs._versions_log() if e["event"] == "kept" and e["agent"] == NAME]
+    assert kept == list(range(1, len(kept) + 1))                             # numbers in order, never reused
 
 
 @pytest.mark.parametrize("seed", range(6))
@@ -130,7 +130,9 @@ def test_concurrent_drops_inserts_and_ejects_stay_consistent(drive, monkeypatch)
     agents = bs.load_agents()
     assert not bs._quarantine_snapshot()
     assert all(f"Own{n}" in agents for n in range(6) if (drive / f"own{n}_agent.py").exists())
-    assert len(list(drive.glob("hello_card_agent_v*_agent.py"))) <= 1
+    assert len([n for n in agents if n.startswith("HelloCard_v")]) <= 1
+    kept = [e["version"] for e in bs._versions_log() if e["event"] == "kept" and e["agent"] == NAME]
+    assert kept == list(range(1, len(kept) + 1))
 
 
 def test_a_real_rar_card_file_reads_and_inserts(client, drive, monkeypatch):

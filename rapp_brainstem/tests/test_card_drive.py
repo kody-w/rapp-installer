@@ -110,7 +110,8 @@ def test_an_update_keeps_the_old_version_answering_and_both_versions_say_what_th
     (drive / NAME).write_bytes(old)
     r = post(client, "/agents/import", card_file()).get_json()
     assert r["status"] == "ok" and "HelloCard_v1" in r["message"], r
-    assert (drive / NAME).read_bytes() == AGENT and (drive / "hello_card_agent_v1_agent.py").read_bytes() == old
+    assert (drive / NAME).read_bytes() == AGENT and kept(drive, old)
+    assert sorted(p.name for p in drive.glob("*_agent.py")) == ["basic_agent.py", NAME]   # nothing new among your files
     agents = bs.load_agents()
     assert set(agents) >= {"HelloCard", "HelloCard_v1"}                   # both answer, nothing is quarantined
     assert agents["HelloCard_v1"].perform() == "hello from the old card" and agents["HelloCard"].perform() == "hello from a card"
@@ -120,7 +121,7 @@ def test_an_update_keeps_the_old_version_answering_and_both_versions_say_what_th
     post(client, "/agents/import", card_file(AGENT.replace(b"hello from a card", b"hello again")))
     now = bs.load_agents()
     assert {"HelloCard", "HelloCard_v2"} <= set(now) and "HelloCard_v1" not in now   # one past version answers: tools never pile up
-    assert (drive / ".past" / "hello_card_agent_v1_agent.py").read_bytes() == old          # the older one is kept, byte for byte
+    assert kept(drive, old)                                                    # the older one is kept, byte for byte
     assert "answers as HelloCard_v2." in now["HelloCard"].to_tool()["function"]["description"]
 
 
@@ -131,10 +132,11 @@ def test_eject_after_two_updates_brings_each_version_back_in_turn(client, drive,
     post(client, "/agents/import", card_file(v2))
     post(client, "/agents/import", card_file())
     assert client.post("/drive/eject", json={"filename": NAME}).get_json()["restored"] is True
-    assert (drive / NAME).read_bytes() == v2 and (drive / "hello_card_agent_v1_agent.py").read_bytes() == v1
+    assert (drive / NAME).read_bytes() == v2
     agents = bs.load_agents()
     assert agents["HelloCard"].perform() == "hello two" and agents["HelloCard_v1"].perform() == "hello one"
-    assert not (drive / ".past" / "hello_card_agent_v1_agent.py").exists()
+    assert client.post("/drive/eject", json={"filename": NAME}).get_json()["ejected"] is True
+    assert (drive / NAME).read_bytes() == v1 and "HelloCard_v1" not in bs.load_agents()
 
 
 def test_the_reviewed_list_is_used_offline_once_fetched(monkeypatch):
@@ -152,7 +154,7 @@ def test_eject_brings_the_version_before_back(client, drive, monkeypatch):
     post(client, "/agents/import", card_file())
     r = client.post("/drive/eject", json={"filename": NAME}).get_json()
     assert r["restored"] is True and (drive / NAME).read_bytes() == old
-    assert not (drive / "hello_card_agent_v1_agent.py").exists() and "HelloCard_v1" not in bs.load_agents()
+    assert "HelloCard_v1" not in bs.load_agents()
 
 
 @pytest.mark.parametrize("bad", [
@@ -200,8 +202,11 @@ def test_plays_count_and_answers_point_at_their_agent_files(client, drive):
     results, _ = bs.run_tool_calls([{"id": "1", "function": {"name": "HelloCard", "arguments": "{}"}}], agents)
     assert results[0]["content"] == "hello from a card"
     assert client.get("/drive").get_json()["cards"][0]["plays"] == 1
-    assert bs.agent_pointers(["HelloCard", "HelloCard", "Nobody"]) == [
+    (drive / NAME).write_bytes(AGENT + b"\n# edited during the chat\n")     # the pointer names what ran, not what's there now
+    assert bs.agent_pointers(["HelloCard", "HelloCard", "Nobody"], agents) == [
         {"name": "HelloCard", "file": NAME, "sha256": hashlib.sha256(AGENT).hexdigest()}]
+    failed = [{"name": "HelloCard", "content": "Error: boom"}, {"name": "HelloCard", "content": "fine"}]
+    assert bs._answered(failed) == ["HelloCard"] and bs._answered(failed[:1]) == []
 
 
 def test_a_plain_py_drop_still_works_the_same(client, drive):
@@ -264,10 +269,20 @@ def test_deleting_an_agent_takes_its_past_versions_out_of_the_tools_too(client, 
     post(client, "/agents/import", card_file())
     assert client.delete(f"/agents/{NAME}").status_code == 200
     assert not {"HelloCard", "HelloCard_v1"} & set(bs.load_agents())
-    assert (drive / ".past" / "hello_card_agent_v1_agent.py").read_bytes() == old
+    assert kept(drive, old) and any(e["event"] == "kept" for e in history(drive))   # its history stays
 
 
 # ── Found by the independent review of the release candidate; each was reproduced before it was fixed ──
+
+def kept(drive, octets):
+    """These bytes are in agents/.past/, under their own fingerprint."""
+    p = drive / ".past" / (hashlib.sha256(octets).hexdigest() + ".py")
+    return p.exists() and p.read_bytes() == octets
+
+
+def history(drive):
+    return [json.loads(l) for l in (drive / ".versions.jsonl").read_text().splitlines()]
+
 
 def drop_py(client, data, name=NAME):
     return client.post("/agents/import", data={"file": (BytesIO(data), name)}, content_type="multipart/form-data")
@@ -310,9 +325,9 @@ def test_a_lost_versions_record_never_blocks_an_update(client, drive):
     v0 = AGENT.replace(b"hello from a card", b"v0")
     (drive / NAME).write_bytes(v0)
     assert drop_py(client, AGENT).get_json()["status"] == "ok"
-    (drive / ".versions.json").unlink()                                # lost, as when an install copies only *.py
+    (drive / ".versions.jsonl").unlink()                               # lost, as when an install copies only *.py
     agents = bs.load_agents()
-    assert {"HelloCard", "HelloCard_v1"} <= set(agents) and not bs._quarantine_snapshot()
+    assert "HelloCard" in agents and not bs._quarantine_snapshot()
     r = drop_py(client, AGENT.replace(b"hello from a card", b"v2"))
     assert r.status_code == 200 and r.get_json()["status"] == "ok", r.get_json()
 
@@ -346,7 +361,7 @@ def test_a_card_with_several_agents_goes_in_whole_or_not_at_all(client, drive, m
     acc = post(client, "/drive/read", page).get_json()["accept"]
     r = post(client, "/agents/import", page, accept=acc)
     assert r.status_code == 400 and "back as they were" in r.get_json()["error"]
-    assert files() == before and not any((drive / ".past").glob("*")) if (drive / ".past").exists() else files() == before
+    assert files() == before
     assert b"mine" in (drive / "hello_card_agent.py").read_bytes() and client.get("/drive").get_json()["cards"] == []
 
 
@@ -355,7 +370,7 @@ def test_a_broken_old_file_is_kept_but_never_answers(client, drive):
     r = drop_py(client, AGENT).get_json()
     assert r["status"] == "ok" and "stays available" not in r["message"] and "agents/.past/" in r["message"]
     assert sorted(p.name for p in drive.glob("*_agent.py") if p.name != "basic_agent.py") == [NAME]
-    assert (drive / ".past" / "hello_card_agent_v1_agent.py").read_bytes() == b"this is not python ((("
+    assert kept(drive, b"this is not python (((") and "HelloCard_v1" not in bs.load_agents()
 
 
 def test_rar_is_not_asked_again_and_again_when_it_cannot_be_reached(monkeypatch):
@@ -404,11 +419,11 @@ def test_a_lost_record_and_a_broken_current_file_never_block_the_fix(client, dri
     old = AGENT.replace(b"hello from a card", b"old")
     (drive / NAME).write_bytes(old)
     assert drop_py(client, AGENT).get_json()["status"] == "ok"
-    (drive / ".versions.json").unlink()
     (drive / NAME).write_bytes(b"broken (((")                 # the current file is broken right now
-    bs._AGENT_FILES.clear()
     agents = bs.load_agents()
-    assert "HelloCard_v1" in agents and "HelloCard" not in agents
+    assert "HelloCard_v1" in agents and "HelloCard" not in agents   # the last version that worked still answers
+    assert not bs._quarantine_snapshot() or all(".past" not in q["file"] for q in bs._quarantine_snapshot())
+    (drive / ".versions.jsonl").unlink()
     r = drop_py(client, AGENT.replace(b"hello from a card", b"fixed"))
     assert r.status_code == 200 and r.get_json()["status"] == "ok", r.get_json()
 
@@ -424,12 +439,6 @@ def test_your_own_v2_file_is_never_taken_for_a_past_version(client, drive):
     assert not tools["HelloCardTwo"].startswith("OLDER VERSION")
 
 
-def test_a_reserved_past_version_name_cannot_be_dropped_over(client, drive):
-    (drive / NAME).write_bytes(AGENT)
-    r = drop_py(client, AGENT, name="hello_card_agent_v1_agent.py")
-    assert r.status_code == 400 and "past version" in r.get_json()["error"]
-
-
 def test_a_version_number_is_never_used_twice_and_each_records_what_replaced_it(client, drive, monkeypatch):
     monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
     v0 = AGENT.replace(b"hello from a card", b"v0")
@@ -437,8 +446,76 @@ def test_a_version_number_is_never_used_twice_and_each_records_what_replaced_it(
     post(client, "/agents/import", card_file())                       # v0 kept as v1
     client.post("/drive/eject", json={"filename": NAME})               # v0 back
     post(client, "/agents/import", card_file())                       # kept again: a new number, not v1 again
-    versions = json.loads((drive / ".versions.json").read_text())
-    assert versions["hello_card_agent_v1_agent.py"]["restored_at"]
-    assert versions["hello_card_agent_v2_agent.py"]["replaced_by"] == hashlib.sha256(AGENT).hexdigest()
-    assert versions["hello_card_agent_v2_agent.py"]["how"] == "card"
-    assert (drive / "hello_card_agent_v2_agent.py").read_bytes() == v0
+    h = history(drive)
+    assert [(e["event"], e["version"]) for e in h] == [("kept", 1), ("restored", 1), ("kept", 2)]
+    assert h[2]["replaced_by"] == hashlib.sha256(AGENT).hexdigest() and h[2]["how"] == "card"
+    assert "HelloCard_v2" in bs.load_agents() and kept(drive, v0)
+
+
+# ── Found by the third review; each reproduced before it was fixed ──
+
+def test_a_v2_named_drop_works_exactly_as_before(client, drive):
+    (drive / "weather_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Weather"))
+    two = AGENT.replace(b"HelloCard", b"WeatherTwo")
+    r = drop_py(client, two, name="weather_agent_v2.py")           # renamed weather_agent_v2_agent.py, as always
+    assert r.status_code == 200 and r.get_json()["status"] == "ok", r.get_json()
+    assert {"Weather", "WeatherTwo"} <= set(bs.load_agents())
+
+
+def test_your_existing_files_are_never_renamed_or_moved_by_an_update(client, drive):
+    mine = AGENT.replace(b"HelloCard", b"HelloCardV2")
+    (drive / NAME).write_bytes(AGENT)
+    (drive / "hello_card_agent_v2_agent.py").write_bytes(mine)      # your own file, with a name like a version's
+    (drive / "hello_card_v1_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Mine1"))
+    assert drop_py(client, AGENT.replace(b"hello from a card", b"new")).get_json()["status"] == "ok"
+    tools = {a.to_tool()["function"]["name"]: a.to_tool()["function"]["description"] for a in bs.load_agents().values()}
+    assert {"HelloCard", "HelloCard_v1", "HelloCardV2", "Mine1"} <= set(tools)
+    assert not tools["HelloCardV2"].startswith("OLDER") and (drive / "hello_card_agent_v2_agent.py").read_bytes() == mine
+    client.post("/drive/eject", json={"filename": NAME})
+    assert (drive / "hello_card_agent_v2_agent.py").read_bytes() == mine
+
+
+def test_a_name_that_differs_only_in_case_shares_one_history_and_overwrites_nothing(client, drive, monkeypatch):
+    a, b, c = (AGENT.replace(b"hello from a card", w) for w in (b"A", b"B", b"C"))
+    (drive / NAME).write_bytes(a)
+    drop_py(client, b)
+    monkeypatch.setattr(bs, "_AGENT_FILES", {})                     # as on Windows, where the old file name matches
+    bs._keep_past_version("Hello_card_agent.py", b, True)
+    assert [e["version"] for e in history(drive) if e["event"] == "kept"] == [1, 2]
+    assert kept(drive, a) and kept(drive, b)
+
+
+def test_delete_then_redrop_never_overwrites_a_kept_version(client, drive):
+    a, b, m, n, p = (AGENT.replace(b"hello from a card", w) for w in (b"A", b"B", b"M", b"N", b"P"))
+    (drive / NAME).write_bytes(a)
+    drop_py(client, b)
+    client.delete(f"/agents/{NAME}")
+    m = m.replace(b"HelloCard", b"Mine")
+    assert drop_py(client, m, name="hello_card_agent_v1.py").get_json()["status"] == "ok"
+    drop_py(client, n)
+    drop_py(client, p)
+    assert kept(drive, a) and kept(drive, b) and kept(drive, n)           # deleted bytes are kept too
+    assert (drive / "hello_card_agent_v1_agent.py").read_bytes() == m
+    h = [(e["version"], e["how"]) for e in history(drive) if e["event"] == "kept" and e["agent"] == NAME]
+    assert h == [(1, "drop"), (2, "delete"), (3, "drop")]
+
+
+def test_past_versions_are_not_files_you_can_delete_and_numbers_still_never_repeat(client, drive):
+    a, b, c = (AGENT.replace(b"hello from a card", w) for w in (b"A", b"B", b"C"))
+    (drive / NAME).write_bytes(a)
+    drop_py(client, b)
+    listed = [x["filename"] if isinstance(x, dict) else x for x in client.get("/agents/files").get_json().get("files", [])] \
+        if client.get("/agents/files").status_code == 200 else []
+    assert not any("_v1" in str(x) or ".past" in str(x) for x in listed)
+    drop_py(client, c)
+    assert [e["version"] for e in history(drive) if e["event"] == "kept"] == [1, 2]
+
+
+def test_eject_never_brings_back_an_agent_you_deleted_before_the_card(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"deleted"))
+    bs.load_agents()
+    client.delete(f"/agents/{NAME}")
+    post(client, "/agents/import", card_file())
+    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
+    assert r["restored"] is False and not (drive / NAME).exists() and "HelloCard" not in bs.load_agents()
