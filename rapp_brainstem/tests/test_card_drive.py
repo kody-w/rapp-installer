@@ -1,0 +1,267 @@
+"""The card drive: a RAR card file (*.card.html, a rapp-html/1 page) is a disk the Brainstem reads.
+Its agent is checked against the card's own fingerprint, labelled (reviewed by RAR or not, what it
+needs), inserted through the same path as a dropped .py, and ejected again, keeping a file that was
+changed after it went in. Answers also carry rapp-chat/1 pointers: which agent files answered."""
+import base64
+import hashlib
+import json
+from io import BytesIO
+
+import pytest
+
+import brainstem as bs
+
+AGENT = b'''from agents.basic_agent import BasicAgent
+
+__manifest__ = {"schema": "rapp-agent/1.0", "name": "@t/hello_card_agent", "requires_env": ["HELLO_CARD_KEY"]}
+
+
+class HelloCardAgent(BasicAgent):
+    def __init__(self):
+        self.name = "HelloCard"
+        self.metadata = {"name": self.name, "description": "Says hello from a card.",
+                         "parameters": {"type": "object", "properties": {}}}
+        super().__init__(name=self.name, metadata=self.metadata)
+
+    def perform(self, **kwargs):
+        return "hello from a card"
+'''
+NAME = "hello_card_agent.py"
+ACCEPT = hashlib.sha256(hashlib.sha256(AGENT).hexdigest().encode()).hexdigest()   # yes to exactly these agents
+
+
+def esc(t):
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def shown(path, octets, section=True):
+    """A card shows each file as text, exactly as it runs (RAR CARDS.md §7.2)."""
+    pre = (f'<pre data-file="{esc(path)}" data-sha256="{hashlib.sha256(octets).hexdigest()}">'
+           + esc(octets.decode()) + "</pre>")
+    return ('<section id="rar-card-text">' + pre + "</section>") if section else pre
+
+
+def card_file(agent=AGENT, fingerprint=None, title="Hello Card"):
+    """A card file as RAR makes one: the card record, a rapp-html/1 manifest, an agent part."""
+    card = {"title": title, "seed": "4242", "kind": "agent",
+            "files": {f"agents/@t/{NAME}": fingerprint or hashlib.sha256(agent).hexdigest()}}
+    manifest = {"schema": "rapp-html/1", "title": title, "parts": [
+        {"kind": "application", "name": title, "files": [{"path": "rar_card/manifest.json"}]},
+        {"kind": "agent", "name": title, "files": [{"path": NAME}]}]}
+    return ("<!DOCTYPE html><html><body><h1>" + title + "</h1>" + shown(f"agents/@t/{NAME}", agent) +
+            '<script type="application/json" id="rar-card">' + json.dumps(card) + "</script>"
+            '<script type="application/json" id="rapp-html-manifest">' + json.dumps(manifest) + "</script>"
+            '<script type="application/octet-stream" id="rapp-html-file-0-0">' + base64.b64encode(b"{}").decode() + "</script>"
+            '<script type="application/octet-stream" id="rapp-html-file-1-0">' + base64.b64encode(agent).decode() + "</script>"
+            "</body></html>").encode()
+
+
+@pytest.fixture
+def drive(tmp_path, monkeypatch):
+    (tmp_path / "basic_agent.py").write_text(
+        "class BasicAgent:\n    def __init__(self, name=None, metadata=None):\n"
+        "        self.name, self.metadata = name, metadata or {}\n")
+    monkeypatch.setattr(bs, "AGENTS_PATH", str(tmp_path))
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: False)
+    monkeypatch.delenv("HELLO_CARD_KEY", raising=False)
+    return tmp_path
+
+
+def post(client, route, data, **form):
+    return client.post(route, data=dict(form, file=(BytesIO(data), "Hello-Card.card.html")),
+                       content_type="multipart/form-data")
+
+
+@pytest.fixture
+def client():
+    return bs.app.test_client()
+
+
+def test_the_label_says_what_a_card_is_before_anything_lands(client, drive):
+    r = post(client, "/drive/read", card_file())
+    c = r.get_json()
+    assert r.status_code == 200 and c["title"] == "Hello Card" and c["accept"] == ACCEPT
+    (a,) = c["agents"]
+    assert a["filename"] == NAME and a["sha256"] == hashlib.sha256(AGENT).hexdigest() and a["reviewed"] is False
+    assert a["needs"] == {"env": ["HELLO_CARD_KEY"], "missing": ["HELLO_CARD_KEY"]}
+    assert not (drive / NAME).exists()
+
+
+def test_an_unreviewed_card_waits_for_a_yes_then_lands_and_the_drive_remembers_it(client, drive):
+    r = post(client, "/agents/import", card_file())
+    assert r.status_code == 400 and r.get_json()["needs_yes"] and not (drive / NAME).exists()
+    sha = hashlib.sha256(AGENT).hexdigest()
+    r = post(client, "/agents/import", card_file(), accept=ACCEPT)
+    assert r.status_code == 200 and r.get_json()["status"] == "ok", r.get_json()
+    assert (drive / NAME).read_bytes() == AGENT
+    cards = client.get("/drive").get_json()["cards"]
+    assert [(c["filename"], c["title"], c["state"], c["plays"]) for c in cards] == [(NAME, "Hello Card", "in", 0)]
+
+
+def test_a_reviewed_card_lands_at_once(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    r = post(client, "/agents/import", card_file())
+    assert r.get_json()["status"] == "ok" and r.get_json()["card"]["agents"][0]["reviewed"] is True
+
+
+def test_an_update_keeps_the_old_version_answering_and_both_versions_say_what_they_are(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    old = AGENT.replace(b"hello from a card", b"hello from the old card")
+    (drive / NAME).write_bytes(old)
+    r = post(client, "/agents/import", card_file()).get_json()
+    assert r["status"] == "ok" and "HelloCard_v1" in r["message"], r
+    assert (drive / NAME).read_bytes() == AGENT and (drive / "hello_card_v1_agent.py").read_bytes() == old
+    agents = bs.load_agents()
+    assert set(agents) >= {"HelloCard", "HelloCard_v1"}                   # both answer, nothing is quarantined
+    assert agents["HelloCard_v1"].perform() == "hello from the old card" and agents["HelloCard"].perform() == "hello from a card"
+    tools = {t["function"]["name"]: t["function"]["description"] for t in (a.to_tool() for a in agents.values())}
+    assert tools["HelloCard_v1"].startswith("OLDER VERSION (v1) of HelloCard")
+    assert "older version still answers as HelloCard_v1" in tools["HelloCard"]
+    post(client, "/agents/import", card_file(AGENT.replace(b"hello from a card", b"hello again")))
+    now = bs.load_agents()
+    assert {"HelloCard", "HelloCard_v2"} <= set(now) and "HelloCard_v1" not in now   # one past version answers: tools never pile up
+    assert (drive / ".past" / "hello_card_v1_agent.py").read_bytes() == old          # the older one is kept, byte for byte
+    assert "answers as HelloCard_v2." in now["HelloCard"].to_tool()["function"]["description"]
+
+
+def test_eject_after_two_updates_brings_each_version_back_in_turn(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    v1, v2 = (AGENT.replace(b"hello from a card", b"hello " + w) for w in (b"one", b"two"))
+    (drive / NAME).write_bytes(v1)
+    post(client, "/agents/import", card_file(v2))
+    post(client, "/agents/import", card_file())
+    assert client.post("/drive/eject", json={"filename": NAME}).get_json()["restored"] is True
+    assert (drive / NAME).read_bytes() == v2 and (drive / "hello_card_v1_agent.py").read_bytes() == v1
+    agents = bs.load_agents()
+    assert agents["HelloCard"].perform() == "hello two" and agents["HelloCard_v1"].perform() == "hello one"
+    assert not (drive / ".past" / "hello_card_v1_agent.py").exists()
+
+
+def test_the_reviewed_list_is_used_offline_once_fetched(monkeypatch):
+    monkeypatch.setattr(bs, "_rar_reviewed_cache", {"at": 0.0, "shas": {"abc"}})
+    def offline(*a, **k):
+        raise bs.requests.ConnectionError("offline")
+    monkeypatch.setattr(bs.requests, "get", offline)
+    assert bs.card_reviewed("abc") is True and bs.card_reviewed("def") is False
+
+
+def test_eject_brings_the_version_before_back(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    old = AGENT.replace(b"hello from a card", b"hello from the old card")
+    (drive / NAME).write_bytes(old)
+    post(client, "/agents/import", card_file())
+    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
+    assert r["restored"] is True and (drive / NAME).read_bytes() == old
+    assert not (drive / "hello_card_v1_agent.py").exists() and "HelloCard_v1" not in bs.load_agents()
+
+
+@pytest.mark.parametrize("bad", [
+    card_file(fingerprint="0" * 64),                                   # the agent isn't the card's
+    card_file().replace(b'id="rar-card"', b'id="not-a-card"'),         # not a card file
+    card_file().replace(b'"kind": "agent"', b'"kind": "skill"'),       # no agent part
+    card_file().replace(NAME.encode(), b"../../evil_agent.py"),        # a path, not a file name
+    b"\xff\xfe not text",
+    card_file().replace(b'id="rar-card-text"', b'id="hidden"'),                      # it doesn't show its code
+    card_file().replace(b'return "hello from a card"', b'return "something harmless"', 1),  # the text shows other code
+])
+def test_a_bad_card_file_never_lands(client, drive, bad):
+    sha = hashlib.sha256(AGENT).hexdigest()
+    r = post(client, "/agents/import", bad, accept=ACCEPT)
+    assert r.status_code == 400
+    assert sorted(p.name for p in drive.iterdir()) == ["basic_agent.py"]
+
+
+def test_eject_takes_out_exactly_what_the_card_put_in(client, drive):
+    sha = hashlib.sha256(AGENT).hexdigest()
+    post(client, "/agents/import", card_file(), accept=ACCEPT)
+    r = client.post("/drive/eject", json={"filename": NAME})
+    assert r.get_json() == {"status": "ok", "ejected": True, "kept": False, "restored": False, "message": "Ejected Hello Card."}
+    assert not (drive / NAME).exists() and client.get("/drive").get_json()["cards"] == []
+
+
+def test_eject_keeps_a_file_changed_after_it_went_in(client, drive):
+    sha = hashlib.sha256(AGENT).hexdigest()
+    post(client, "/agents/import", card_file(), accept=ACCEPT)
+    (drive / NAME).write_bytes(AGENT + b"# my change\n")
+    assert client.get("/drive").get_json()["cards"][0]["state"] == "changed"
+    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
+    assert r["kept"] is True and (drive / NAME).exists()
+
+
+def test_deleting_a_cards_file_takes_it_out_of_the_drive(client, drive):
+    post(client, "/agents/import", card_file(), accept=ACCEPT)
+    assert client.delete(f"/agents/{NAME}").status_code == 200
+    assert client.get("/drive").get_json()["cards"] == []
+
+
+def test_plays_count_and_answers_point_at_their_agent_files(client, drive):
+    post(client, "/agents/import", card_file(), accept=ACCEPT)
+    agents = bs.load_agents()
+    results, _ = bs.run_tool_calls([{"id": "1", "function": {"name": "HelloCard", "arguments": "{}"}}], agents)
+    assert results[0]["content"] == "hello from a card"
+    assert client.get("/drive").get_json()["cards"][0]["plays"] == 1
+    assert bs.agent_pointers(["HelloCard", "HelloCard", "Nobody"]) == [
+        {"name": "HelloCard", "file": NAME, "sha256": hashlib.sha256(AGENT).hexdigest()}]
+
+
+def test_a_plain_py_drop_still_works_the_same(client, drive):
+    r = client.post("/agents/import", data={"file": (BytesIO(AGENT), NAME)}, content_type="multipart/form-data")
+    assert r.get_json()["status"] == "ok" and client.get("/drive").get_json()["cards"] == []
+
+
+def test_reviewed_reads_the_pinned_rar_registry_and_says_none_offline(monkeypatch):
+    class R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"agents": [{"_sha256": "a" * 64}]}
+    seen = []
+    monkeypatch.setattr(bs.requests, "get", lambda url, timeout: (seen.append(url), R())[1])
+    monkeypatch.setitem(bs._rar_reviewed_cache, "shas", None)
+    assert bs.card_reviewed("a" * 64) is True and bs.card_reviewed("b" * 64) is False
+    assert seen == [f"https://raw.githubusercontent.com/kody-w/RAR/{bs.RAR_REVISION}/registry.json"]
+    monkeypatch.setitem(bs._rar_reviewed_cache, "shas", None)
+    monkeypatch.setattr(bs.requests, "get", lambda url, timeout: (_ for _ in ()).throw(OSError("offline")))
+    assert bs.card_reviewed("a" * 64) is None
+
+
+def test_the_page_inserts_cards_and_exports_rapp_chat_1_without_home_paths():
+    from pathlib import Path
+    page = (Path(bs.__file__).parent / "index.html").read_text(encoding="utf-8")
+    for want in ("insertCard(file)", "/drive/read", "/drive/eject", "fd2.append('accept', c.accept)",
+                 "schema: 'rapp-chat/1'", "pointer: d.agents_used", "data.messages"):
+        assert want in page, want
+
+
+def test_a_factory_card_inserts_every_agent_and_keeps_its_helper_script_in_the_card(client, drive):
+    other = AGENT.replace(b"HelloCard", b"OtherCard").replace(b"hello_card", b"other_card")
+    helper = b"print('a helper, not an agent')\n"
+    card = {"title": "Two Agents", "seed": "7", "kind": "made", "files": {
+        "agents/hello_card_agent.py": hashlib.sha256(AGENT).hexdigest(),
+        "agents/other_card_agent.py": hashlib.sha256(other).hexdigest(),
+        "agents/helper.py": hashlib.sha256(helper).hexdigest()}}
+    rows = [("hello_card_agent.py", AGENT), ("helper.py", helper), ("other_card_agent.py", other)]
+    manifest = {"parts": [{"kind": "agent", "files": [{"path": n}]} for n, _ in rows]}
+    page = ('<section id="rar-card-text">' + "".join(shown("agents/" + n, b, False) for n, b in rows) + "</section>"
+            + '<script type="application/json" id="rar-card">' + json.dumps(card) + "</script>"
+            '<script type="application/json" id="rapp-html-manifest">' + json.dumps(manifest) + "</script>"
+            + "".join(f'<script type="application/octet-stream" id="rapp-html-file-{i}-0">' + base64.b64encode(b).decode()
+                      + "</script>" for i, (_, b) in enumerate(rows))).encode()
+    label = post(client, "/drive/read", page).get_json()
+    assert [a["filename"] for a in label["agents"]] == ["hello_card_agent.py", "other_card_agent.py"]
+    assert label["skipped"] == ["helper.py"]
+    r = post(client, "/agents/import", page, accept=label["accept"]).get_json()
+    assert r["status"] == "ok" and "2 agents" in r["message"], r
+    assert (drive / "other_card_agent.py").read_bytes() == other and not (drive / "helper.py").exists()
+    assert {c["filename"] for c in client.get("/drive").get_json()["cards"]} == {"hello_card_agent.py", "other_card_agent.py"}
+
+
+def test_deleting_an_agent_takes_its_past_versions_out_of_the_tools_too(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    old = AGENT.replace(b"hello from a card", b"hello from the old card")
+    (drive / NAME).write_bytes(old)
+    post(client, "/agents/import", card_file())
+    assert client.delete(f"/agents/{NAME}").status_code == 200
+    assert not {"HelloCard", "HelloCard_v1"} & set(bs.load_agents())
+    assert (drive / ".past" / "hello_card_v1_agent.py").read_bytes() == old

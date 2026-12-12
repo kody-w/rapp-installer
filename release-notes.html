@@ -90,12 +90,67 @@
     <p>Changelog for the RAPP Brainstem project.</p>
   </div>
 
+  <!-- ── v0.6.18 ── -->
+  <div class="release">
+    <div class="release-header">
+      <span class="release-version">v0.6.18</span>
+      <span class="release-date">December 12, 2026</span>
+      <span class="release-tag">Latest</span>
+    </div>
+    <div class="release-body">
+
+      <div class="highlight">
+        Card files: agents you can drop in and stop worrying about. A RAR card file (<code>*.card.html</code>) is one page that opens in any browser and shows its own code. Drop it on the Brainstem and its agents load; eject it and they go. Updating an agent never breaks what you had, because the version before stays usable. Nothing you rely on changes: dropping a <code>.py</code> works exactly as before.
+      </div>
+
+      <h3>Why this is in the kernel</h3>
+      <ul>
+        <li>Each item below has to happen where agents are loaded, installed or called. An agent can't check another agent's code before it loads, keep a replaced file, or see which files answered a chat. So these belong in <code>brainstem.py</code>, and nothing else does: no new server, no new settings, no new dependencies.</li>
+        <li>Each one closes a way an agent could break or surprise you: code that isn't what you read, an update that loses the version that worked, a removal that deletes your own edits, a chat that can't say which agents answered it.</li>
+      </ul>
+
+      <h3>Insert and eject cards</h3>
+      <ul>
+        <li>Drop a <code>.card.html</code> anywhere in the chat, the same way you drop a <code>.py</code>. A card can carry one agent or several; a helper script it carries rides along but is not installed.</li>
+        <li>Before anything is installed you see the card's label: whether RAR reviewed each agent (its exact fingerprint is in the pinned RAR registry), which keys it needs that your <code>.env</code> doesn't have yet, and which agents it would update. An agent RAR has not reviewed needs your yes, because it runs Python on this computer with your access.</li>
+        <li>Your agents list shows which agents came from a card, whether it's reviewed, whether you changed the file since, and how often it was used. A card's agents get an <strong>Eject</strong> button in place of Delete.</li>
+        <li>Eject removes exactly what the card put in. If you edited the file after inserting it, it stays. If the card had updated an agent, the version before it comes back.</li>
+      </ul>
+
+      <h3>The code you read is the code that runs</h3>
+      <ul>
+        <li>A card file shows every agent's source as plain text on the page, readable by a person or an AI with no script running.</li>
+        <li>On insert, each agent must match the card's own sha256 fingerprint, and the text the card shows must be exactly that code. A card whose shown text and code differ is refused and nothing is installed.</li>
+      </ul>
+
+      <h3>Updates never break you</h3>
+      <ul>
+        <li>When an agent is replaced (by a card or a dropped <code>.py</code>), the new one becomes current and the old file is kept byte for byte as <code>&lt;name&gt;_v1_agent.py</code>. It keeps answering as <code>Name_v1</code>.</li>
+        <li>The AI sees both. The old one's description says it's the older version and when it was replaced; the new one's says it was updated and the older one is still there. The AI can tell you about the change in its own words when you use it, with nothing extra to set up.</li>
+        <li>Only one past version answers at a time, so repeated updates never pile up tools. Older ones are kept in <code>agents/.past/</code>, where they don't load. Deleting an agent takes its past versions out of the tools too; they stay in <code>agents/.past/</code>.</li>
+      </ul>
+
+      <h3>Chats point to the exact agents</h3>
+      <ul>
+        <li>Every <code>/chat</code> and <code>/chat/stream</code> answer adds <code>agents_used</code>: the name, file name and sha256 of each agent that answered. It's an added field; nothing existing changed.</li>
+        <li>Exported chats are marked <code>rapp-chat/1</code>, carry those pointers, and replace your home folder with <code>~</code> in agent output. Import also accepts the older <code>{version, messages}</code> export.</li>
+      </ul>
+
+      <h3>What does not change</h3>
+      <ul>
+        <li>The agent contract, the <code>/chat</code> contract (one field added), the installer one-liners, and the <code>~/.brainstem</code>, <code>.env</code> and <code>.brainstem_data/</code> layouts.</li>
+        <li>Dropping a <code>.py</code> works exactly as before; replacing one now also keeps the version before.</li>
+        <li>New files in <code>agents/</code>: <code>.drive.json</code> (what each card put there), <code>.versions.json</code> (the past versions) and the <code>.past/</code> folder. The loader ignores all three.</li>
+      </ul>
+
+    </div>
+  </div>
+
   <!-- ── v0.6.0 ── -->
   <div class="release">
     <div class="release-header">
       <span class="release-version">v0.6.0</span>
       <span class="release-date">April 11, 2026</span>
-      <span class="release-tag">Latest</span>
     </div>
     <div class="release-body">
 
