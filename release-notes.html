@@ -90,10 +90,10 @@
     <p>Changelog for the RAPP Brainstem project.</p>
   </div>
 
-  <!-- ── v0.6.18 ── -->
+  <!-- ── v0.6.20 ── -->
   <div class="release">
     <div class="release-header">
-      <span class="release-version">v0.6.18</span>
+      <span class="release-version">v0.6.20</span>
       <span class="release-date">December 12, 2026</span>
       <span class="release-tag">Latest</span>
     </div>
@@ -112,7 +112,7 @@
       <h3>Insert and eject cards</h3>
       <ul>
         <li>Drop a <code>.card.html</code> anywhere in the chat, the same way you drop a <code>.py</code>. A card can carry one agent or several; a helper script it carries rides along but is not installed. A card with several agents goes in whole or not at all: if any one of them fails to load, everything is put back exactly as it was.</li>
-        <li>Before anything is installed you see the card's label: whether RAR reviewed each agent (its exact fingerprint is in the pinned RAR registry), which keys it needs that your <code>.env</code> doesn't have yet, and which agents it would update. An agent RAR has not reviewed needs your yes, because it runs Python on this computer with your access.</li>
+        <li>Before anything is installed you see the card's label: whether each agent is in RAR's reviewed list as of this Brainstem release (its exact fingerprint is in the RAR registry this release pins), which keys it needs that your <code>.env</code> doesn't have yet, and which agents it would update. An agent that isn't in that list needs your yes, because it runs Python on this computer with your access. A card newer than this release can be fine and simply not be in the list yet.</li>
         <li>Your agents list shows which agents came from a card, whether it's reviewed, whether you changed the file since, and how often it was used. A card's agents get an <strong>Eject</strong> button in place of Delete.</li>
         <li>Eject removes exactly what the card put in. An agent you already had, byte for byte, is still yours: the card didn't put it in, so eject never takes it. If you edited the file after inserting it, it stays. If the card had updated an agent, the version before it comes back.</li>
       </ul>
@@ -120,15 +120,16 @@
       <h3>The code you read is the code that runs</h3>
       <ul>
         <li>A card file shows every agent's source as plain text on the page, readable by a person or an AI with no script running.</li>
-        <li>On insert, each agent must match the card's own sha256 fingerprint, and the card's text section must show exactly that code. The section may hold only plain headings, paragraphs and code blocks, so code can't be tucked into a comment or a hidden element. A card that breaks either rule is refused and nothing is installed.</li>
+        <li>On insert, each agent must match the card's own sha256 fingerprint, and the card's text section must contain exactly that code as plain text. The section may hold only plain headings, paragraphs and code blocks. A card that breaks either rule is refused and nothing is installed.</li>
+        <li>What this proves: the page carries the real code as plain text that any reader or AI can read. What it can't prove: how a browser draws the page, since page styling can hide any part of it. The label and your yes are still the gate for code RAR hasn't reviewed.</li>
       </ul>
 
       <h3>Updates never break you</h3>
       <ul>
-        <li>When an agent is replaced (by a card or a dropped <code>.py</code>), the new one becomes current and the old file is kept byte for byte as <code>&lt;name&gt;_v1_agent.py</code>. It keeps answering as <code>Name_v1</code>.</li>
+        <li>When an agent is replaced (by a card or a dropped <code>.py</code>), the new one becomes current and the old file is kept byte for byte as <code>x_agent_v1_agent.py</code> beside <code>x_agent.py</code>. It keeps answering as <code>Name_v1</code>. The file name alone says what it is, so nothing depends on a separate record; that name is reserved and can't be dropped over.</li>
         <li>The AI sees both. The old one's description says it's the older version and when it was replaced; the new one's says it was updated and the older one is still there. The AI can tell you about the change in its own words when you use it, with nothing extra to set up.</li>
-        <li>Only one past version answers at a time, so repeated updates never pile up tools. Older ones are kept in <code>agents/.past/</code>, where they don't load. Deleting an agent takes its past versions out of the tools too; they stay in <code>agents/.past/</code>.</li>
-        <li>Only a file that worked is kept as a past version: replacing a broken file doesn't keep the broken one. A past version is recognised by its file name too, so updates keep working even if <code>agents/.versions.json</code> is lost (for example, after a reinstall that copies only <code>.py</code> files).</li>
+        <li>Only one past version answers at a time, so repeated updates never pile up tools. Older ones are kept in <code>agents/.past/</code>, where they don't load. A replaced file that didn't work is kept there too, so your bytes are never lost, but it never answers. Deleting an agent takes its past version out of the tools; it stays in <code>agents/.past/</code>.</li>
+        <li>Nothing kept is ever deleted, and a version number is never used twice: eject marks a version restored rather than erasing its record. <code>agents/.versions.json</code> records each version's date, fingerprint, whether it worked, and what replaced it and how (card or dropped file), so an agent's whole history can be followed.</li>
       </ul>
 
       <h3>Chats point to the exact agents</h3>

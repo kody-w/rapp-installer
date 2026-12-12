@@ -1817,14 +1817,14 @@
       const lines = [`Insert the card "${c.title}"?`, ''];
       for (const a of c.agents) {
         lines.push(`${a.filename}: ` + (a.reviewed === true ? 'reviewed by RAR \u2713'
-          : a.reviewed === false ? 'NOT reviewed by RAR'
+          : a.reviewed === false ? "not in RAR's reviewed list as of this Brainstem release"
           : "couldn't check with RAR right now (offline)"));
         const missing = (a.needs && a.needs.missing) || [];
         if (missing.length) lines.push(`  needs ${missing.join(', ')}, which isn't set in .env yet`);
         if (a.replaces) lines.push(`  updates your ${a.filename}; the version you have now stays available as an older version`);
         if (a.already) lines.push('  that exact agent is already here');
       }
-      if (c.agents.some(a => a.reviewed !== true)) lines.push('', 'An agent that RAR has not reviewed runs Python on this computer with your access.');
+      if (c.agents.some(a => a.reviewed !== true)) lines.push('', "Only insert it if you trust where it came from: its agent runs Python on this computer with your access. (A newer card can be fine and simply not be in this Brainstem's list yet.)");
       if (c.skipped && c.skipped.length) lines.push('', `It also carries ${c.skipped.join(', ')}, which isn't an agent and stays in the card.`);
       if (!confirm(lines.join('\n'))) return;
       const fd2 = new FormData();
@@ -3680,9 +3680,9 @@
     if (!fullTranscript.length) { alert('Nothing to export yet.'); return; }
     // Tool output can name this computer's folders; an exported chat says ~ instead.
     const home = s => typeof s === 'string'
-      // a home folder at the start of a path (never inside a web address), plain or JSON-escaped
-      ? s.replace(/(^|[\s"'`(=])\/(?:Users|home)\/[^\/\s"'`\\)\]},;]+/g, '$1~')
-         .replace(/(^|[\s"'`(=])[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)[^\\\/\s"'`)\]},;]+/g, '$1~')
+      // a home folder anywhere, plain or JSON-escaped, except right after a web host (example.com/Users/...)
+      ? s.replace(/(^|[^A-Za-z0-9])[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)[^\\\/\s"'`)\]},;:*<>\u2018\u2019\u201c\u201d]+/g, '$1~')
+         .replace(/(^|[^A-Za-z0-9._-])\/(?:Users|home)\/[^\/\s"'`\\)\]},;:*<>\u2018\u2019\u201c\u201d]+/g, '$1~')
       : s;
     const payload = {
       schema: 'rapp-chat/1',

@@ -1544,7 +1544,12 @@ def _versions_read():
         return {}
 
 
-_PAST_FILE = re.compile(r"(.+)_v([1-9][0-9]{0,5})_agent\.py")
+# A past version of x_agent.py is kept as x_agent_v<k>_agent.py: the name alone says what it is, so it
+# never depends on agents/.versions.json (which keeps only the date and the card it came from). One past
+# version answers beside the current one; older ones, and any old file that didn't work, wait in
+# agents/.past/, where nothing loads.
+_PAST_FILE = re.compile(r"(.+_agent)_v([1-9][0-9]{0,5})_agent\.py")
+_agents_write_lock = threading.RLock()   # every change to agents/ files: import, insert, eject, delete
 
 
 def _past_name(name, k):
@@ -1553,84 +1558,87 @@ def _past_name(name, k):
     return name[:64 - len(suffix)] + suffix
 
 
-def _past_from_file_name(filepath, name):
-    """A past version the record has lost (it was deleted, or an install copied only *.py): its file is
-    <stem>_v<k>_agent.py beside <stem>_agent.py, and it defines the same agent that file does."""
-    m = _PAST_FILE.fullmatch(os.path.basename(filepath))
-    if not m:
-        return None
-    sibling = os.path.join(os.path.dirname(filepath), m.group(1) + "_agent.py")
-    if not os.path.exists(sibling) or _AGENT_FILES.get(name) != sibling:
-        return None
-    return {"of": os.path.basename(sibling), "version": int(m.group(2))}
-
-
-def _version_view(filepath, instance):
-    """Name and describe a past version, or tell the current version its past ones exist."""
-    meta, name = getattr(instance, "metadata", None), getattr(instance, "name", None)
-    if not isinstance(meta, dict) or not isinstance(name, str) or not name:
-        return
-    desc = meta.get("description") if isinstance(meta.get("description"), str) else ""
-    versions = _versions_read()
-    mine = versions.get(os.path.basename(filepath))
-    if not (isinstance(mine, dict) and isinstance(mine.get("version"), int) and not mine.get("archived")):
-        mine = _past_from_file_name(filepath, name)
-    if isinstance(mine, dict) and isinstance(mine.get("version"), int):
-        old = _past_name(name, mine["version"])
-        when = str(mine.get("kept_at") or "")[:10]
-        instance.name = old
-        instance.metadata = dict(meta, name=old, description=(
-            f"OLDER VERSION (v{mine['version']}) of {name}, kept{' on ' + when if when else ''} when a newer "
-            f"{name} replaced it. Use {name} unless the person asks for the old behavior or {name} isn't "
-            f"working for them. " + desc).strip())
-        return
-    past = sorted((e["version"], str(e.get("kept_at") or "")[:10]) for e in versions.values()
-                  if isinstance(e, dict) and e.get("of") == os.path.basename(filepath) and isinstance(e.get("version"), int)
-                  and not e.get("archived"))
-    if past:
-        olds = ", ".join(_past_name(name, k) for k, _ in past)
-        instance.metadata = dict(meta, description=(desc + (
-            f" (Updated{' on ' + past[-1][1] if past[-1][1] else ''}. The older version still answers as {olds}. "
-            f"When the person uses {name}, let them know it was updated and that the older one is there if "
-            f"they need it.)")).strip())
-
-
-def _keep_past_version(name, octets):
-    """Keep the replaced bytes of agents/<name> as its next past version. Returns that version number."""
-    with _drive_lock:
-        return _keep_past_version_locked(name, octets)
-
-
-def _keep_past_version_locked(name, octets):
-    stem = name[:-len("_agent.py")] if name.endswith("_agent.py") else name[:-3]
-    versions = _versions_read()
-    k = 1 + max([e["version"] for e in versions.values() if isinstance(e, dict) and e.get("of") == name
-                 and isinstance(e.get("version"), int)] or [0])
-    while os.path.exists(os.path.join(AGENTS_PATH, f"{stem}_v{k}_agent.py")):
-        k += 1
-    past = f"{stem}_v{k}_agent.py"
-    _atomic_write_bytes(os.path.join(AGENTS_PATH, past), octets)
-    entry = {"of": name, "version": k, "sha256": hashlib.sha256(octets).hexdigest(),
-             "kept_at": datetime.now(timezone.utc).isoformat()}
-    card = _drive_read().get(name)
-    if isinstance(card, dict) and card.get("sha256") == entry["sha256"]:
-        entry["card"] = card              # it came from a card: eject brings that card's entry back
-    # One past version answers beside the current one. Older ones are kept byte for byte in
-    # agents/.past/, where they don't load, so repeated updates never pile up tools.
-    for f, e in versions.items():
-        if isinstance(e, dict) and e.get("of") == name and not e.get("archived"):
-            src = os.path.join(AGENTS_PATH, f)
-            if os.path.exists(src):
-                os.makedirs(_past_dir(), exist_ok=True)
-                os.replace(src, os.path.join(_past_dir(), f))
-            e["archived"] = True
-    versions[past] = entry
-    _atomic_write_json(_versions_path(), versions)
-    return k
+def _past_file(name, k):
+    return name[:-3] + f"_v{k}_agent.py"
 
 
 def _past_dir():
     return os.path.join(AGENTS_PATH, ".past")
+
+
+def _past_of(filepath):
+    """(current file name, k) when this file is a past version of a file that is here, else None."""
+    m = _PAST_FILE.fullmatch(os.path.basename(filepath))
+    if m and os.path.exists(os.path.join(os.path.dirname(filepath), m.group(1) + ".py")):
+        return m.group(1) + ".py", int(m.group(2))
+    return None
+
+
+def _pasts(name):
+    """Every kept version of agents/<name>: [(k, path)], oldest first, answering (agents/) or waiting (.past/)."""
+    out = []
+    for root in (AGENTS_PATH, _past_dir()):
+        for path in glob.glob(os.path.join(root, glob.escape(name[:-3]) + "_v*_agent.py")):
+            m = _PAST_FILE.fullmatch(os.path.basename(path))
+            if m and m.group(1) + ".py" == name:
+                out.append((int(m.group(2)), path))
+    return sorted(out)
+
+
+def _version_view(filepath, instance):
+    """Name and describe a past version, or tell the current version its past one is there."""
+    meta, name = getattr(instance, "metadata", None), getattr(instance, "name", None)
+    if not isinstance(meta, dict) or not isinstance(name, str) or not name:
+        return
+    desc = meta.get("description") if isinstance(meta.get("description"), str) else ""
+    mine = _past_of(filepath)
+    if mine:
+        of, k = mine
+        rec = _versions_read().get(os.path.basename(filepath))
+        when = str(rec.get("kept_at") or "")[:10] if isinstance(rec, dict) else ""
+        old = _past_name(name, k)
+        instance.name = old
+        instance.metadata = dict(meta, name=old, description=(
+            f"OLDER VERSION (v{k}) of {name}, kept{' on ' + when if when else ''} when a newer "
+            f"{name} replaced it. Use {name} unless the person asks for the old behavior or {name} isn't "
+            f"working for them. " + desc).strip())
+        return
+    if not os.path.basename(filepath).endswith("_agent.py"):
+        return
+    live = [k for k, path in _pasts(os.path.basename(filepath)) if os.path.dirname(path) == os.path.dirname(filepath)]
+    if live:
+        rec = _versions_read().get(_past_file(os.path.basename(filepath), live[-1]))
+        when = str(rec.get("kept_at") or "")[:10] if isinstance(rec, dict) else ""
+        olds = ", ".join(_past_name(name, k) for k in live)
+        instance.metadata = dict(meta, description=(desc + (
+            f" (Updated{' on ' + when if when else ''}. The older version still answers as {olds}. "
+            f"When the person uses {name}, let them know it was updated and that the older one is there if "
+            f"they need it.)")).strip())
+
+
+def _keep_past_version(name, octets, worked, replaced_by=None, how="drop"):
+    """Keep the replaced bytes of agents/<name> as its next past version, always. It answers beside the
+    current one if it worked as an agent; otherwise it waits in agents/.past/. Returns k."""
+    with _agents_write_lock:
+        kept = _pasts(name)
+        versions = _versions_read()
+        k = 1 + max([v for v, _ in kept] + [e["version"] for e in versions.values() if isinstance(e, dict)
+                                           and e.get("of") == name and isinstance(e.get("version"), int)] + [0])
+        past = _past_file(name, k)
+        os.makedirs(_past_dir(), exist_ok=True)
+        for _, path in kept:                       # the one answering now steps back into .past/
+            if os.path.dirname(path) == AGENTS_PATH:
+                os.replace(path, os.path.join(_past_dir(), os.path.basename(path)))
+        _atomic_write_bytes(os.path.join(AGENTS_PATH if worked else _past_dir(), past), octets)
+        entry = {"of": name, "version": k, "sha256": hashlib.sha256(octets).hexdigest(),
+                 "kept_at": datetime.now(timezone.utc).isoformat(), "worked": bool(worked),
+                 "replaced_by": replaced_by, "how": how}   # lineage: the version that came next, and how
+        card = _drive_read().get(name)
+        if isinstance(card, dict) and card.get("sha256") == entry["sha256"]:
+            entry["card"] = card              # it came from a card: eject brings that card's entry back
+        versions[past] = entry
+        _atomic_write_json(_versions_path(), versions)
+        return k
 
 
 def _validate_agent_instance(instance):
@@ -1942,11 +1950,13 @@ def _auto_install(package):
     _failed_installs.add(package)
     return False
 
-_AGENT_FILES = {}   # agent name -> the file it was loaded from (chat pointers, the card drive)
+_AGENT_FILES = {}   # agent name -> the file it was loaded from, as of the last load_agents()
+_LOADED_SHA = {}    # file -> sha256 of the bytes that loaded, so a stale answer is never trusted
 
 
 def load_agents():
     agents = {}
+    loaded_files, loaded_sha = {}, {}
     pattern = os.path.join(AGENTS_PATH, "*_agent.py")
     files = sorted(glob.glob(pattern))
 
@@ -1961,7 +1971,9 @@ def load_agents():
                 )
                 continue
             agents[name] = instance
-            _AGENT_FILES[name] = filepath
+            loaded_files[name] = filepath
+            if filepath not in loaded_sha:
+                loaded_sha[filepath] = _file_sha(filepath)
             print(f"[brainstem] Agent loaded: {name}")
 
     # Rebuild the quarantine registry to this sweep: drop entries for files that are
@@ -1971,6 +1983,10 @@ def load_agents():
             _quarantined_agents.pop(gone, None)
 
     print(f"[brainstem] {len(agents)} agent(s) ready.")
+    _AGENT_FILES.clear()
+    _AGENT_FILES.update(loaded_files)
+    _LOADED_SHA.clear()
+    _LOADED_SHA.update(loaded_sha)
     return agents
 
 # ── LLM call ─────────────────────────────────────────────────────────────────
@@ -3206,6 +3222,8 @@ def read_card_file(data):
             raise ValueError(f"{title}: {name} isn't text.")
         if text.count(opener) != 1 or shown not in section:
             raise ValueError(f"{title}: the code it shows for {name} isn't the code it runs, so nothing was inserted.")
+        if _PAST_FILE.fullmatch(name):
+            raise ValueError(f"{title}: {name} is a name kept for past versions, so it wasn't inserted.")
         if not re.fullmatch(r"[A-Za-z0-9_]+_agent\.py", name) or name == "basic_agent.py":
             skipped.append(name)          # it rides in the card (a helper script), but it isn't an agent
             continue
@@ -3221,9 +3239,8 @@ def card_reviewed(sha):
     """True when RAR reviewed this exact agent (its sha256 is in the pinned RAR registry), False when
     not, None when that can't be checked right now (offline). Checked once an hour at most."""
     now = time.time()
-    if _rar_reviewed_cache["shas"] is None and now - _rar_reviewed_cache.get("failed_at", 0.0) < 60:
-        return None                # tried in the last minute and couldn't reach RAR
-    if _rar_reviewed_cache["shas"] is None or now - _rar_reviewed_cache["at"] > 3600:
+    recently_failed = now - _rar_reviewed_cache.get("failed_at", 0.0) < 60   # don't wait on RAR again so soon
+    if (_rar_reviewed_cache["shas"] is None or now - _rar_reviewed_cache["at"] > 3600) and not recently_failed:
         try:
             r = requests.get(f"https://raw.githubusercontent.com/kody-w/RAR/{RAR_REVISION}/registry.json", timeout=6)
             r.raise_for_status()
@@ -3233,6 +3250,8 @@ def card_reviewed(sha):
             _rar_reviewed_cache["failed_at"] = now
             if _rar_reviewed_cache["shas"] is None:
                 return None        # never fetched and offline: can't say
+    if _rar_reviewed_cache["shas"] is None:
+        return None
     return sha in _rar_reviewed_cache["shas"]
 
 
@@ -3340,7 +3359,7 @@ def drive_eject():
     """Take a card out: its agent file goes, unless it was changed after it went in (then it stays)."""
     import werkzeug.utils
     name = werkzeug.utils.secure_filename(str((request.get_json(silent=True) or {}).get("filename") or ""))
-    with _drive_lock:
+    with _agents_write_lock, _drive_lock:
         d = _drive_read()
         e = d.get(name)
         if not isinstance(e, dict):
@@ -3351,21 +3370,19 @@ def drive_eject():
         restored = None
         if sha is not None and not kept:
             os.remove(path)
-            versions = _versions_read()
-            past = sorted((v["version"], f) for f, v in versions.items() if isinstance(v, dict)
-                          and v.get("of") == name and isinstance(v.get("version"), int) and not v.get("archived"))
-            if past and os.path.exists(os.path.join(AGENTS_PATH, past[-1][1])):
-                k, pf = past[-1]           # the version before this card comes back as the current one
-                with open(os.path.join(AGENTS_PATH, pf), "rb") as fh:
+            kept_versions = _pasts(name)
+            if kept_versions:                  # the version before this card comes back as the current one
+                k, pf = kept_versions[-1]
+                with open(pf, "rb") as fh:
                     _atomic_write_bytes(path, fh.read())
-                os.remove(os.path.join(AGENTS_PATH, pf))
-                restored = versions.pop(pf)
-                older = sorted((v["version"], f) for f, v in versions.items() if isinstance(v, dict)
-                               and v.get("of") == name and isinstance(v.get("version"), int) and v.get("archived"))
-                if older and os.path.exists(os.path.join(_past_dir(), older[-1][1])):
-                    of = older[-1][1]      # and the one before that answers as the past version again
-                    os.replace(os.path.join(_past_dir(), of), os.path.join(AGENTS_PATH, of))
-                    versions[of].pop("archived", None)
+                os.remove(pf)
+                versions = _versions_read()
+                restored = dict(versions.get(os.path.basename(pf)) or {"of": name, "version": k})
+                versions[os.path.basename(pf)] = dict(restored, restored_at=datetime.now(timezone.utc).isoformat())
+                rest = _pasts(name)            # and the newest older one that worked answers as the past version
+                ok = [(v, f) for v, f in rest if (versions.get(os.path.basename(f)) or {}).get("worked") is True]
+                if ok and not any(os.path.dirname(f) == AGENTS_PATH for _, f in rest):
+                    os.replace(ok[-1][1], os.path.join(AGENTS_PATH, os.path.basename(ok[-1][1])))
                 _atomic_write_json(_versions_path(), versions)
         d.pop(name, None)
         if restored and isinstance(restored.get("card"), dict):
@@ -3383,26 +3400,25 @@ def drive_eject():
                                + (" The version before it is back." if restored else "")})
 
 
-def _agents_snapshot():
-    """Everything an insert can change in agents/, to put back exactly if it can't finish."""
+def _agents_snapshot(names):
+    """The files an insert of these agents can change: each agent file, its kept versions, and the
+    versions record. Nothing else in agents/ is touched, so nothing else is ever put back."""
+    paths = {_versions_path()}
+    for name in names:
+        paths.add(os.path.join(AGENTS_PATH, name))
+        for root in (AGENTS_PATH, _past_dir()):
+            paths.update(glob.glob(os.path.join(root, glob.escape(name[:-3]) + "_v*_agent.py")))
     snap = {}
-    for root in (AGENTS_PATH, _past_dir()):
-        if os.path.isdir(root):
-            for f in os.listdir(root):
-                path = os.path.join(root, f)
-                if os.path.isfile(path):
-                    with open(path, "rb") as fh:
-                        snap[path] = fh.read()
+    for path in paths:
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                snap[path] = fh.read()
     return snap
 
 
-def _agents_restore(snap):
-    for root in (AGENTS_PATH, _past_dir()):
-        if os.path.isdir(root):
-            for f in os.listdir(root):
-                path = os.path.join(root, f)
-                if os.path.isfile(path) and path not in snap:
-                    os.remove(path)
+def _agents_restore(snap, names):
+    for path in set(_agents_snapshot(names)) - set(snap):
+        os.remove(path)                    # made by this insert
     for path, octets in snap.items():
         if os.path.exists(path):
             with open(path, "rb") as fh:
@@ -3422,15 +3438,21 @@ def _insert_card(data):
     unreviewed = [a["filename"] for a in c["agents"] if card_reviewed(a["sha256"]) is not True]
     accepted = hmac.compare_digest((request.form.get("accept") or "").strip().lower(), _card_accept(c))
     if unreviewed and not accepted:
-        return jsonify({"error": f"{c['title']} isn't reviewed by RAR ({', '.join(unreviewed)}). "
+        return jsonify({"error": f"{c['title']} isn't in RAR's reviewed list as of this Brainstem release ({', '.join(unreviewed)}). "
                                  "Inserting it runs its code on this computer.",
                         "needs_yes": True, "card": _card_label(c)}), 400
-    snap = _agents_snapshot()
+    with _agents_write_lock:
+        return _insert_card_locked(c)
+
+
+def _insert_card_locked(c):
+    names = [a["filename"] for a in c["agents"]]
+    snap = _agents_snapshot(names)
     done, notes = [], []
     try:
         for a in c["agents"]:
             before = _file_sha(os.path.join(AGENTS_PATH, a["filename"]))
-            body, code = _install_agent_payload(a["filename"], a["agent"])
+            body, code = _install_agent_payload(a["filename"], a["agent"], "card")
             if body.get("status") != "ok":
                 raise RuntimeError(f"{a['filename']}: {body.get('error')}")
             done.append({"filename": a["filename"], "reviewed": card_reviewed(a["sha256"]), "needs": a["needs"],
@@ -3439,12 +3461,13 @@ def _insert_card(data):
             if note:
                 notes.append(note)
     except Exception as e:
-        _agents_restore(snap)
+        _agents_restore(snap, names)
         try:
             load_agents()
         except Exception:
             pass
-        return jsonify({"error": f"{c['title']} couldn't be inserted ({e}). Nothing was changed."}), 400
+        return jsonify({"error": f"{c['title']} couldn't be inserted ({e}). None of its agents were installed; "
+                                 "your agent files are back as they were."}), 400
     with _drive_lock:
         d = _drive_read()
         for a, row in zip(c["agents"], done):
@@ -3517,21 +3540,19 @@ def agents_delete(filename):
         return jsonify({"error": "basic_agent.py is the shared base class and cannot be deleted."}), 400
     filepath = os.path.join(AGENTS_PATH, safe_name)
     if os.path.exists(filepath):
-        os.remove(filepath)
-        with _drive_lock:
-            d = _drive_read()
-            if d.pop(safe_name, None) is not None:
-                _drive_write(d)
-            versions = _versions_read()
-            changed = versions.pop(safe_name, None) is not None
-            for f, v in versions.items():   # its past versions stop answering too; kept in agents/.past/
-                if isinstance(v, dict) and v.get("of") == safe_name and not v.get("archived"):
-                    if os.path.exists(os.path.join(AGENTS_PATH, f)):
-                        os.makedirs(_past_dir(), exist_ok=True)
-                        os.replace(os.path.join(AGENTS_PATH, f), os.path.join(_past_dir(), f))
-                    v["archived"], changed = True, True
-            if changed:
-                _atomic_write_json(_versions_path(), versions)
+        with _agents_write_lock:
+            for _, path in _pasts(safe_name):   # its past version stops answering too; kept in agents/.past/
+                if os.path.dirname(path) == AGENTS_PATH:
+                    os.makedirs(_past_dir(), exist_ok=True)
+                    os.replace(path, os.path.join(_past_dir(), os.path.basename(path)))
+            os.remove(filepath)
+            with _drive_lock:
+                d = _drive_read()
+                if d.pop(safe_name, None) is not None:
+                    _drive_write(d)
+                versions = _versions_read()
+                if versions.pop(safe_name, None) is not None:
+                    _atomic_write_json(_versions_path(), versions)
         # Reload agents so memory drops it
         try:
             load_agents()
@@ -3577,24 +3598,34 @@ def agents_import():
         if not hmac.compare_digest(actual_sha256, expected_sha256):
             return jsonify({"error": "Agent integrity check failed; the downloaded bytes do not match the RAR catalog."}), 400
 
-    body, code = _install_agent_payload(safe_name, payload)
+    with _agents_write_lock:
+        body, code = _install_agent_payload(safe_name, payload)
     return jsonify(body), code
 
 
-def _install_agent_payload(safe_name, payload):
+def _install_agent_payload(safe_name, payload, how="drop"):
     """Write an agent file, load it, and roll back if it doesn't load or its name collides.
     Returns (json body, status). Shared by a dropped .py and an inserted card."""
     os.makedirs(AGENTS_PATH, exist_ok=True)
+    if _past_of(os.path.join(AGENTS_PATH, safe_name)):
+        return ({"error": f"{safe_name} is the name a past version of {_past_of(os.path.join(AGENTS_PATH, safe_name))[0]} "
+                          "is kept under. Rename the file and drop it again."}, 400)
     filepath = os.path.join(AGENTS_PATH, safe_name)
     previous_payload, previous_worked = None, []
     if os.path.exists(filepath):
         with open(filepath, "rb") as existing_file:
             previous_payload = existing_file.read()
-        # The agents the old file answers as. Only a file that worked is kept as a past version.
-        try:
-            previous_worked = sorted(_load_agent_from_file(filepath))
-        except Exception:
-            previous_worked = []
+        # What the old file answers as: from the last load, else by loading it (every chat loads every
+        # agent anyway). One that doesn't answer is kept too, in agents/.past/, where it doesn't load.
+        here = os.path.normcase(os.path.abspath(filepath))
+        fresh = _LOADED_SHA.get(filepath) == hashlib.sha256(previous_payload).hexdigest()
+        previous_worked = sorted(n for n, f in _AGENT_FILES.items()
+                                 if fresh and os.path.normcase(os.path.abspath(f)) == here and not _past_of(f))
+        if not previous_worked:
+            try:
+                previous_worked = sorted(_load_agent_from_file(filepath))
+            except Exception:
+                previous_worked = []
     _atomic_write_bytes(filepath, payload)
 
     # load_agents() swallows per-file errors (returns {} for a broken file), so it
@@ -3639,11 +3670,21 @@ def _install_agent_payload(safe_name, payload):
         }, 409)
 
     message = f"Agent {safe_name} imported successfully."
-    if previous_payload is not None and previous_payload != payload and previous_worked:
-        k = _keep_past_version(safe_name, previous_payload)
+    if previous_payload is not None and previous_payload != payload:
+        try:
+            k = _keep_past_version(safe_name, previous_payload, bool(previous_worked),
+                                   hashlib.sha256(payload).hexdigest(), how)
+        except OSError as e:               # e.g. a file held open on Windows: never half-replace
+            _atomic_write_bytes(filepath, previous_payload)
+            load_agents()
+            return ({"error": f"Couldn't keep the previous version of {safe_name} ({e}); "
+                              "the previous installation was preserved."}, 200)
         load_agents()
-        message += (" The previous version stays available as "
-                    + ", ".join(_past_name(n, k) for n in sorted(previous_worked)) + ".")
+        if previous_worked:
+            message += (" The previous version stays available as "
+                        + ", ".join(_past_name(n, k) for n in sorted(previous_worked)) + ".")
+        else:
+            message += f" The previous file didn't load, so it's kept in agents/.past/ ({_past_file(safe_name, k)})."
     return ({"status": "ok", "message": message, "agents": sorted(loaded)}, 200)
 
 
