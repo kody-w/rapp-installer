@@ -100,7 +100,7 @@
     <div class="release-body">
 
       <div class="highlight">
-        Card files: agents you can drop in and stop worrying about. A RAR card file (<code>*.card.html</code>) is one page that opens in any browser and shows its own code. Drop it on the Brainstem and its agents load; eject it and they go. Updating or deleting an agent never loses what you had: every version is kept, and the last one that worked stays usable. Your agent files are never renamed or moved.
+        Card files: agents you can drop in and stop worrying about. A RAR card file (<code>*.card.html</code>) is one page that opens in any browser and shows its own code. Drop it on the Brainstem and its agents load; eject it and they go. Updating or deleting an agent never loses what you had: every version is kept, byte for byte, and ejecting a card puts back exactly what it replaced. Your agent files are never renamed or moved, and the AI's tools are exactly the agent files you have.
       </div>
 
       <h3>Why this is in the kernel</h3>
@@ -124,26 +124,27 @@
         <li>What this proves: the file carries the real code as plain text that any reader or AI can read. What it can't prove: that a browser shows it, since the page's own markup or styling can hide any part of it (wrapping it in a comment, a template, a hidden element). The label and your yes are still the gate for code RAR hasn't reviewed.</li>
       </ul>
 
-      <h3>Updates never break you</h3>
+      <h3>Nothing is ever lost</h3>
       <ul>
-        <li>When an agent is replaced (by a card or a dropped <code>.py</code>) or deleted, its bytes are kept in <code>agents/.past/</code>, named by their own sha256 fingerprint, so a kept version can never overwrite another. Your files in <code>agents/</code> are never renamed, moved or reinterpreted, whatever their names.</li>
-        <li>Beside each agent, its latest earlier version that worked keeps answering as <code>Name_v1</code>, <code>Name_v2</code>…, and it keeps answering if the current file stops loading. Only one earlier version answers per agent, so repeated updates never pile up tools. A replaced file that didn't load is kept but never answers.</li>
-        <li>The AI sees both. The old one's description says it's the older version and when it was replaced; the current one's says it was updated, that the older one is still there, and asks the AI to mention the update when you use it. So every update adds one tool to that agent, and the AI will bring it up.</li>
-        <li>Eject puts the version before back as the current file. Delete removes the agent and its earlier version from the tools; the bytes stay kept, so a delete can be undone by dropping them back.</li>
-        <li>Nothing kept is ever deleted. <code>agents/.versions.jsonl</code> is the history, one line added per event and never edited: each version's number, fingerprint, date, whether it worked, and what replaced it and how (card, dropped file or delete). Version numbers come from it, so none is used twice; eject adds a <em>restored</em> line rather than erasing anything. If that file is lost, the kept bytes remain but earlier versions stop answering until the next update.</li>
+        <li>When an agent is replaced (by a card or a dropped <code>.py</code>) or deleted, its bytes are kept in <code>agents/.past/</code>, named by their own sha256 fingerprint, so a kept version can never overwrite another. The install message says which version number it was kept as.</li>
+        <li>Kept versions never load or run. Only the agent files in <code>agents/</code> become tools, exactly as before; your files there are never renamed, moved or reinterpreted, whatever their names.</li>
+        <li>Ejecting a card puts back exactly the version that inserting it replaced, as the current file. If nothing was there before, eject removes the agent. If you changed the file after inserting the card, eject leaves it alone.</li>
+        <li>A deleted or replaced version can be brought back by hand: copy its file from <code>agents/.past/</code> back into <code>agents/</code> under the agent's name.</li>
+        <li><code>agents/.versions.jsonl</code> is the history, one line added per event: each version's number, fingerprint, date, whether it was working when replaced, and what replaced it and how (card, dropped file or delete). Lines are only ever added: eject, and a card insert that fails and is put back, each add a <em>restored</em> line. Version numbers come from it, so none is used twice for an agent, and a line half-written in a crash is skipped without costing the next one.</li>
+        <li>Kept versions live with your agents, so anything that keeps <code>agents/</code> keeps them. The installer's repair path for a damaged install (one with no <code>.git</code>) carries over only <code>agents/*.py</code>, so it does not carry the kept versions or their history; a normal upgrade keeps everything.</li>
       </ul>
 
       <h3>Chats point to the exact agents</h3>
       <ul>
-        <li>Every <code>/chat</code> and <code>/chat/stream</code> answer adds <code>agents_used</code>: the name, file name and sha256 of each agent whose call ran without an error, taken from the exact bytes that ran (an earlier version points at its kept file). It's an added field; nothing existing changed.</li>
-        <li>Exported chats are marked <code>rapp-chat/1</code>, carry those pointers, and replace home folders with <code>~</code> in every message and agent output: Mac, Linux, WSL and Windows paths, any letter case, names with spaces, and paths inside JSON. A path right after a web address is left alone. Import also accepts the older <code>{version, messages}</code> export.</li>
+        <li>Every <code>/chat</code> and <code>/chat/stream</code> answer adds <code>agents_used</code>: the name, file name and sha256 of each agent whose call ran without an error, taken from the exact bytes that ran. It's an added field; nothing existing changed.</li>
+        <li>Exported chats are marked <code>rapp-chat/1</code>, carry those pointers, and replace home folders with <code>~</code> in every message and agent output: Mac (<code>/Users/…</code>), Linux (<code>/home/…/</code>, <code>/root/</code>), WSL and Windows paths (any letter case), names with spaces, and paths inside JSON. Web routes such as <code>/users/123</code> and paths right after a web address are left alone. Import also accepts the older <code>{version, messages}</code> export.</li>
       </ul>
 
       <h3>What does not change</h3>
       <ul>
         <li>The agent contract, the <code>/chat</code> contract (one field added), the installer one-liners, and the <code>~/.brainstem</code>, <code>.env</code> and <code>.brainstem_data/</code> layouts.</li>
-        <li>Dropping a <code>.py</code> works as before, under any name it worked under before. What's new when it replaces or deletes one: the old bytes are kept, and the last version that worked answers beside it as described above.</li>
-        <li>New in <code>agents/</code>: <code>.drive.json</code> (what each card put there), <code>.versions.jsonl</code> (the history) and the <code>.past/</code> folder (kept bytes). The loader never loads them as agents of their own.</li>
+        <li>Dropping or deleting a <code>.py</code> works as before, under any name it worked under before, and the AI sees the same tools. What's new: the old bytes are kept, as described above.</li>
+        <li>New in <code>agents/</code>: <code>.drive.json</code> (what each card put there), <code>.versions.jsonl</code> (the history) and the <code>.past/</code> folder (kept bytes). The loader never loads any of them.</li>
       </ul>
 
     </div>

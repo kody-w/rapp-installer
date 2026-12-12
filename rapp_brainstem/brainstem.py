@@ -522,6 +522,15 @@ def _atomic_write_bytes(path, data):
                 os.chmod(path, 0o600)
             except OSError:
                 pass
+        if path.endswith(".py"):
+            # Python's bytecode cache checks only size and the second it was written: new bytes of the
+            # same size in the same second would run the old code. Drop the cache for this file.
+            stem = os.path.splitext(os.path.basename(path))[0]
+            for pyc in glob.glob(os.path.join(directory, "__pycache__", glob.escape(stem) + ".*.pyc")):
+                try:
+                    os.remove(pyc)
+                except OSError:
+                    pass
     finally:
         if os.path.exists(tmp):
             try:
@@ -1524,13 +1533,11 @@ _quarantine_lock = threading.Lock()
 _quarantine_logged = set()
 
 
-# ── Agent versions ── nothing is lost when an agent is replaced. The replaced bytes are kept in
-# agents/.past/<sha256>.py (named by their own fingerprint, so they can never overwrite anything),
-# and agents/.versions.jsonl records the history, one line appended per event, never edited.
-# No file in agents/ is reserved, renamed or reinterpreted: the loader only adds, beside each
-# current agent, its latest past version that worked, answering under its own tool name
-# (Name_vK). The model sees both: the old one's description says what it is and when it was
-# replaced; the current one's says the older one is still there.
+# ── Agent versions ── nothing is lost when an agent is replaced or deleted. The replaced bytes are
+# kept in agents/.past/<sha256>.py (named by their own fingerprint, so they can never overwrite
+# anything), and agents/.versions.jsonl records the history, one line appended per event. Kept
+# versions never load or run: no file in agents/ is reserved, renamed or reinterpreted, and the tools
+# the AI sees are exactly the agent files you have. Ejecting a card puts back exactly what it replaced.
 
 _agents_write_lock = threading.RLock()   # every change to agents/ files: import, insert, eject, delete
 
@@ -1562,20 +1569,24 @@ def _versions_log():
 
 def _versions_append(entry):
     os.makedirs(AGENTS_PATH, exist_ok=True)
-    with open(_versions_path(), "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, sort_keys=True) + "\n")
+    path = _versions_path()
+    torn = False
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                torn = f.read(1) != b"\n"          # a crash left half a line: start on a fresh one
+    except OSError:
+        pass
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(("\n" if torn else "") + json.dumps(entry, sort_keys=True) + "\n")
         f.flush()
         os.fsync(f.fileno())
 
 
 def _same_file_name(a, b):
     return a.lower() == b.lower()             # one history per file name, whatever the case (Windows, macOS)
-
-
-def _past_name(name, k):
-    """Name_vK, always distinct from Name, within the 64-character tool-name limit."""
-    suffix = f"_v{k}"
-    return name[:64 - len(suffix)] + suffix
 
 
 def _past_bytes_path(sha):
@@ -1606,16 +1617,6 @@ def _kept_versions(name, log=None):
     return [(k, dict(e, restored=k in restored)) for k, e in kept]
 
 
-def _answering_past(name, current_sha, log=None):
-    """The past version that answers beside agents/<name>: the latest one kept that worked, isn't the
-    current bytes, wasn't restored, and whose bytes are here. None if there isn't one."""
-    for k, e in reversed(_kept_versions(name, log)):
-        if (e.get("worked") and not e["restored"] and e["sha256"] != current_sha
-                and os.path.exists(_past_bytes_path(e["sha256"]))):
-            return k, e
-    return None
-
-
 def _keep_past_version(name, octets, worked, replaced_by=None, how="drop"):
     """Record the replaced bytes of agents/<name> as its next version. Returns k. Numbers come from
     the append-only log, so none is ever used twice while agents/.versions.jsonl is kept."""
@@ -1636,38 +1637,6 @@ def _point(instance, file, sha):
     """Remember which file and exact bytes this agent was loaded from, for the chat's pointers."""
     try:
         instance._rapp_pointer = {"file": file, "sha256": sha}
-    except Exception:
-        pass
-
-
-def _relabel_past(instance, name, k, when):
-    """Make a loaded past version answer as Name_vK. False if the agent won't take the new name."""
-    meta = getattr(instance, "metadata", None)
-    if not isinstance(meta, dict):
-        return False
-    desc = meta.get("description") if isinstance(meta.get("description"), str) else ""
-    old = _past_name(name, k)
-    try:
-        instance.name = old
-        instance.metadata = dict(meta, name=old, description=(
-            f"OLDER VERSION (v{k}) of {name}, kept{' on ' + when if when else ''} when a newer "
-            f"{name} replaced it. Use {name} unless the person asks for the old behavior or {name} isn't "
-            f"working for them. " + desc).strip())
-    except Exception:
-        return False
-    return getattr(instance, "name", None) == old
-
-
-def _mention_past(instance, olds, when):
-    meta = getattr(instance, "metadata", None)
-    if not isinstance(meta, dict):
-        return
-    desc = meta.get("description") if isinstance(meta.get("description"), str) else ""
-    try:
-        instance.metadata = dict(meta, description=(desc + (
-            f" (Updated{' on ' + when if when else ''}. The older version still answers as {olds}. "
-            f"When the person uses {instance.name}, let them know it was updated and that the older one is "
-            f"there if they need it.)")).strip())
     except Exception:
         pass
 
@@ -2012,41 +1981,6 @@ def load_agents():
     with _quarantine_lock:
         for gone in [f for f in _quarantined_agents if f not in files]:
             _quarantined_agents.pop(gone, None)
-
-    # Beside each agent file, its latest past version that worked answers as Name_vK: next to the
-    # current one, or alone while the current file doesn't load (an update never leaves you with nothing).
-    log = _versions_log()
-    with_history = {e["agent"].lower() for e in log}
-    for filepath in files:
-        if os.path.basename(filepath).lower() not in with_history:
-            continue
-        mine = [n for n, f in loaded_files.items() if f == filepath]
-        past = _answering_past(os.path.basename(filepath), _file_sha(filepath), log)
-        if not past:
-            continue
-        k, e = past
-        when = str(e.get("at") or "")[:10]
-        past_path = _past_bytes_path(e["sha256"])
-        try:
-            olds = _load_agent_from_file(past_path)
-        except Exception:
-            olds = {}
-        with _quarantine_lock:                     # a past version that won't load just doesn't answer
-            _quarantined_agents.pop(past_path, None)
-        for old_name, instance in olds.items():
-            if mine and old_name not in mine:
-                continue
-            try:
-                ok = (_relabel_past(instance, old_name, k, when) and instance.name not in agents
-                      and _validate_agent_instance(instance) is None
-                      and instance.to_tool()["function"]["name"] == instance.name)
-            except Exception:
-                ok = False
-            if ok:
-                agents[instance.name] = instance
-                _point(instance, os.path.basename(past_path), e["sha256"])
-                if old_name in agents:
-                    _mention_past(agents[old_name], instance.name, when)
 
     print(f"[brainstem] {len(agents)} agent(s) ready.")
     _AGENT_FILES.clear()
@@ -3277,7 +3211,7 @@ def read_card_file(data):
         except (binascii.Error, ValueError):
             raise ValueError("That card file is damaged.")
         sha = hashlib.sha256(octets).hexdigest()
-        if not hmac.compare_digest(sha, fingerprints[name][0]):
+        if not hmac.compare_digest(sha.encode(), str(fingerprints[name][0]).encode()):
             raise ValueError(f"{title}: {name} doesn't match the card's own fingerprint, so nothing was inserted.")
         # What a person or an AI reads in the card is exactly the code that runs (RAR CARDS.md §7.2).
         esc = lambda t: t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -3437,8 +3371,8 @@ def drive_eject():
         kept = sha is not None and sha != e.get("sha256")
         restored = None
         if sha is not None and not kept:
-            back = [(k, v) for k, v in _kept_versions(name)          # only what this card's bytes replaced
-                    if v.get("replaced_by") == sha and v.get("how") == "card" and not v["restored"]
+            back = [(k, v) for k, v in _kept_versions(name)          # exactly what this insertion replaced
+                    if k == e.get("replaced") and not v["restored"]
                     and v["sha256"] != sha and os.path.exists(_past_bytes_path(v["sha256"]))]
             if back:                           # the version before this card comes back as the current one
                 k, restored = back[-1]
@@ -3467,8 +3401,8 @@ def drive_eject():
 def _agents_snapshot(names):
     """What an insert of these agents can change: each agent file and the history log. Kept bytes in
     agents/.past/ are named by fingerprint and never overwrite anything, so they need no undo."""
-    snap = {}
-    for path in [_versions_path()] + [os.path.join(AGENTS_PATH, n) for n in names]:
+    snap = {"log": len(_versions_log())}
+    for path in [os.path.join(AGENTS_PATH, n) for n in names]:
         if os.path.isfile(path):
             with open(path, "rb") as fh:
                 snap[path] = fh.read()
@@ -3478,6 +3412,10 @@ def _agents_snapshot(names):
 
 
 def _agents_restore(snap, names):
+    for e in _versions_log()[snap.pop("log"):]:    # versions this insert kept are current again
+        if e.get("event") == "kept":
+            _versions_append({"event": "restored", "agent": e["agent"], "version": e["version"],
+                              "at": datetime.now(timezone.utc).isoformat(), "why": "insert failed"})
     for path, octets in snap.items():
         if octets is None:
             if os.path.exists(path):
@@ -3497,7 +3435,7 @@ def _insert_card(data):
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     unreviewed = [a["filename"] for a in c["agents"] if card_reviewed(a["sha256"]) is not True]
-    accepted = hmac.compare_digest((request.form.get("accept") or "").strip().lower(), _card_accept(c))
+    accepted = hmac.compare_digest((request.form.get("accept") or "").strip().lower().encode(), _card_accept(c).encode())
     if unreviewed and not accepted:
         return jsonify({"error": f"{c['title']} isn't in RAR's reviewed list as of this Brainstem release ({', '.join(unreviewed)}). "
                                  "Inserting it runs its code on this computer.",
@@ -3517,7 +3455,8 @@ def _insert_card_locked(c):
             if body.get("status") != "ok":
                 raise RuntimeError(f"{a['filename']}: {body.get('error')}")
             done.append({"filename": a["filename"], "reviewed": card_reviewed(a["sha256"]), "needs": a["needs"],
-                         "put_in": before != a["sha256"], "agents": body.get("agents", [])})
+                         "put_in": before != a["sha256"], "agents": body.get("agents", []),
+                         "replaced": body.get("kept_version")})
             note = body["message"].split("successfully.", 1)[-1].strip()
             if note:
                 notes.append(note)
@@ -3536,7 +3475,8 @@ def _insert_card_locked(c):
                 d[a["filename"]] = {"title": c["title"], "seed": c["seed"], "sha256": a["sha256"], "reviewed": row["reviewed"],
                                     "inserted_at": datetime.now(timezone.utc).isoformat(),
                                     "plays": (d.get(a["filename"]) or {}).get("plays", 0) if not row["put_in"] else 0,
-                                    "agents": row["agents"]}
+                                    "agents": row["agents"],
+                                    "replaced": row["replaced"] if row["put_in"] else d[a["filename"]].get("replaced")}
             # an agent that was already here, exactly, stays yours: the card didn't put it in, so eject won't take it
         _drive_write(d)
     there = [r["filename"] for r in done if not r["put_in"]]
@@ -3740,12 +3680,8 @@ def _install_agent_payload(safe_name, payload, how="drop"):
             return ({"error": f"Couldn't keep the previous version of {safe_name} ({e}); "
                               "the previous installation was preserved."}, 200)
         load_agents()
-        if previous_worked:
-            message += (" The previous version stays available as "
-                        + ", ".join(_past_name(n, k) for n in sorted(previous_worked)) + ".")
-        else:
-            message += (f" The previous file didn't load, so it doesn't answer, but its bytes are kept in "
-                        f"agents/.past/ as version {k}.")
+        message += f" The previous version is kept (version {k} of {safe_name}, in agents/.past/)."
+        return ({"status": "ok", "message": message, "agents": sorted(loaded), "kept_version": k}, 200)
     return ({"status": "ok", "message": message, "agents": sorted(loaded)}, 200)
 
 
