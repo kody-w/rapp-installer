@@ -3680,7 +3680,9 @@
     if (!fullTranscript.length) { alert('Nothing to export yet.'); return; }
     // Tool output can name this computer's folders; an exported chat says ~ instead.
     const home = s => typeof s === 'string'
-      ? s.replace(/\/(?:Users|home)\/[^\/\s"'`]+/g, '~').replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/g, '~')
+      // a home folder at the start of a path (never inside a web address), plain or JSON-escaped
+      ? s.replace(/(^|[\s"'`(=])\/(?:Users|home)\/[^\/\s"'`\\)\]},;]+/g, '$1~')
+         .replace(/(^|[\s"'`(=])[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)[^\\\/\s"'`)\]},;]+/g, '$1~')
       : s;
     const payload = {
       schema: 'rapp-chat/1',

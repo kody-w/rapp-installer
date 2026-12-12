@@ -1544,6 +1544,27 @@ def _versions_read():
         return {}
 
 
+_PAST_FILE = re.compile(r"(.+)_v([1-9][0-9]{0,5})_agent\.py")
+
+
+def _past_name(name, k):
+    """Name_vK, always distinct from Name, within the 64-character tool-name limit."""
+    suffix = f"_v{k}"
+    return name[:64 - len(suffix)] + suffix
+
+
+def _past_from_file_name(filepath, name):
+    """A past version the record has lost (it was deleted, or an install copied only *.py): its file is
+    <stem>_v<k>_agent.py beside <stem>_agent.py, and it defines the same agent that file does."""
+    m = _PAST_FILE.fullmatch(os.path.basename(filepath))
+    if not m:
+        return None
+    sibling = os.path.join(os.path.dirname(filepath), m.group(1) + "_agent.py")
+    if not os.path.exists(sibling) or _AGENT_FILES.get(name) != sibling:
+        return None
+    return {"of": os.path.basename(sibling), "version": int(m.group(2))}
+
+
 def _version_view(filepath, instance):
     """Name and describe a past version, or tell the current version its past ones exist."""
     meta, name = getattr(instance, "metadata", None), getattr(instance, "name", None)
@@ -1552,8 +1573,10 @@ def _version_view(filepath, instance):
     desc = meta.get("description") if isinstance(meta.get("description"), str) else ""
     versions = _versions_read()
     mine = versions.get(os.path.basename(filepath))
+    if not (isinstance(mine, dict) and isinstance(mine.get("version"), int) and not mine.get("archived")):
+        mine = _past_from_file_name(filepath, name)
     if isinstance(mine, dict) and isinstance(mine.get("version"), int):
-        old = f"{name}_v{mine['version']}"[:64]
+        old = _past_name(name, mine["version"])
         when = str(mine.get("kept_at") or "")[:10]
         instance.name = old
         instance.metadata = dict(meta, name=old, description=(
@@ -1565,7 +1588,7 @@ def _version_view(filepath, instance):
                   if isinstance(e, dict) and e.get("of") == os.path.basename(filepath) and isinstance(e.get("version"), int)
                   and not e.get("archived"))
     if past:
-        olds = ", ".join(f"{name}_v{k}" for k, _ in past)
+        olds = ", ".join(_past_name(name, k) for k, _ in past)
         instance.metadata = dict(meta, description=(desc + (
             f" (Updated{' on ' + past[-1][1] if past[-1][1] else ''}. The older version still answers as {olds}. "
             f"When the person uses {name}, let them know it was updated and that the older one is there if "
@@ -1574,6 +1597,11 @@ def _version_view(filepath, instance):
 
 def _keep_past_version(name, octets):
     """Keep the replaced bytes of agents/<name> as its next past version. Returns that version number."""
+    with _drive_lock:
+        return _keep_past_version_locked(name, octets)
+
+
+def _keep_past_version_locked(name, octets):
     stem = name[:-len("_agent.py")] if name.endswith("_agent.py") else name[:-3]
     versions = _versions_read()
     k = 1 + max([e["version"] for e in versions.values() if isinstance(e, dict) and e.get("of") == name
@@ -3137,6 +3165,15 @@ def read_card_file(data):
     title = str(card.get("title") or "That card")[:200]
     if text.count('<section id="rar-card-text"') != 1:
         raise ValueError(f"{title} doesn't show its code as text, so it wasn't inserted.")
+    shown_at = text.index('<section id="rar-card-text"')
+    shown_end = text.find("</section>", shown_at)
+    section = text[shown_at:shown_end] if shown_end > 0 else ""
+    # The section holds only headings, paragraphs and <pre> blocks; code in it is escaped, so any other
+    # markup (a comment, <template>, <style>, an attribute that hides) means it isn't plainly shown.
+    tags = re.findall(r"<[^>]*>", section)
+    if not section or tags[0] not in ('<section id="rar-card-text">', '<section id="rar-card-text" aria-label="This card as text">') or any(
+            not re.fullmatch(r'</?(?:h2|h3|p|pre)>|<pre data-file="[^"<>]*" data-sha256="[0-9a-f]{64}">', t) for t in tags[1:]):
+        raise ValueError(f"{title} doesn't show its code plainly, so it wasn't inserted.")
     fingerprints, paths = {}, {}
     for path, sha in files.items():
         if isinstance(path, str) and path.endswith(".py"):
@@ -3154,7 +3191,7 @@ def read_card_file(data):
         if body is None or len(fingerprints.get(name, [])) != 1:
             raise ValueError("That card file isn't put together the way a card file is.")
         try:
-            octets = base64.b64decode(body, validate=True)
+            octets = base64.b64decode("".join(body.split()), validate=True)
         except (binascii.Error, ValueError):
             raise ValueError("That card file is damaged.")
         sha = hashlib.sha256(octets).hexdigest()
@@ -3167,7 +3204,7 @@ def read_card_file(data):
             shown = opener + esc(octets.decode("utf-8")) + "</pre>"
         except UnicodeDecodeError:
             raise ValueError(f"{title}: {name} isn't text.")
-        if text.count(opener) != 1 or shown not in text:
+        if text.count(opener) != 1 or shown not in section:
             raise ValueError(f"{title}: the code it shows for {name} isn't the code it runs, so nothing was inserted.")
         if not re.fullmatch(r"[A-Za-z0-9_]+_agent\.py", name) or name == "basic_agent.py":
             skipped.append(name)          # it rides in the card (a helper script), but it isn't an agent
@@ -3184,6 +3221,8 @@ def card_reviewed(sha):
     """True when RAR reviewed this exact agent (its sha256 is in the pinned RAR registry), False when
     not, None when that can't be checked right now (offline). Checked once an hour at most."""
     now = time.time()
+    if _rar_reviewed_cache["shas"] is None and now - _rar_reviewed_cache.get("failed_at", 0.0) < 60:
+        return None                # tried in the last minute and couldn't reach RAR
     if _rar_reviewed_cache["shas"] is None or now - _rar_reviewed_cache["at"] > 3600:
         try:
             r = requests.get(f"https://raw.githubusercontent.com/kody-w/RAR/{RAR_REVISION}/registry.json", timeout=6)
@@ -3191,6 +3230,7 @@ def card_reviewed(sha):
             _rar_reviewed_cache.update(at=now, shas={a.get("_sha256") for a in r.json().get("agents", [])
                                                      if isinstance(a, dict) and a.get("_sha256")})
         except Exception:
+            _rar_reviewed_cache["failed_at"] = now
             if _rar_reviewed_cache["shas"] is None:
                 return None        # never fetched and offline: can't say
     return sha in _rar_reviewed_cache["shas"]
@@ -3322,10 +3362,9 @@ def drive_eject():
                 restored = versions.pop(pf)
                 older = sorted((v["version"], f) for f, v in versions.items() if isinstance(v, dict)
                                and v.get("of") == name and isinstance(v.get("version"), int) and v.get("archived"))
-                if older:                  # and the one before that answers as the past version again
-                    of = older[-1][1]
-                    if os.path.exists(os.path.join(_past_dir(), of)):
-                        os.replace(os.path.join(_past_dir(), of), os.path.join(AGENTS_PATH, of))
+                if older and os.path.exists(os.path.join(_past_dir(), older[-1][1])):
+                    of = older[-1][1]      # and the one before that answers as the past version again
+                    os.replace(os.path.join(_past_dir(), of), os.path.join(AGENTS_PATH, of))
                     versions[of].pop("archived", None)
                 _atomic_write_json(_versions_path(), versions)
         d.pop(name, None)
@@ -3344,8 +3383,38 @@ def drive_eject():
                                + (" The version before it is back." if restored else "")})
 
 
+def _agents_snapshot():
+    """Everything an insert can change in agents/, to put back exactly if it can't finish."""
+    snap = {}
+    for root in (AGENTS_PATH, _past_dir()):
+        if os.path.isdir(root):
+            for f in os.listdir(root):
+                path = os.path.join(root, f)
+                if os.path.isfile(path):
+                    with open(path, "rb") as fh:
+                        snap[path] = fh.read()
+    return snap
+
+
+def _agents_restore(snap):
+    for root in (AGENTS_PATH, _past_dir()):
+        if os.path.isdir(root):
+            for f in os.listdir(root):
+                path = os.path.join(root, f)
+                if os.path.isfile(path) and path not in snap:
+                    os.remove(path)
+    for path, octets in snap.items():
+        if os.path.exists(path):
+            with open(path, "rb") as fh:
+                if fh.read() == octets:
+                    continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _atomic_write_bytes(path, octets)
+
+
 def _insert_card(data):
-    """POST /agents/import with a card file: checked, then each agent installed like a dropped .py."""
+    """POST /agents/import with a card file: checked, then each agent installed like a dropped .py.
+    All of its agents go in, or none do. The drive records only files the card put in or changed."""
     try:
         c = read_card_file(data)
     except ValueError as e:
@@ -3356,26 +3425,43 @@ def _insert_card(data):
         return jsonify({"error": f"{c['title']} isn't reviewed by RAR ({', '.join(unreviewed)}). "
                                  "Inserting it runs its code on this computer.",
                         "needs_yes": True, "card": _card_label(c)}), 400
+    snap = _agents_snapshot()
     done, notes = [], []
-    for a in c["agents"]:
-        body, code = _install_agent_payload(a["filename"], a["agent"])
-        if body.get("status") != "ok":
-            return jsonify(dict(body, error=f"{a['filename']}: {body.get('error')}",
-                                inserted=[d["filename"] for d in done])), code
-        reviewed = card_reviewed(a["sha256"])
-        with _drive_lock:
-            d = _drive_read()
-            d[a["filename"]] = {"title": c["title"], "seed": c["seed"], "sha256": a["sha256"], "reviewed": reviewed,
-                                "inserted_at": datetime.now(timezone.utc).isoformat(), "plays": 0,
-                                "agents": body.get("agents", [])}
-            _drive_write(d)
-        done.append({"filename": a["filename"], "reviewed": reviewed, "needs": a["needs"]})
-        note = body["message"].split("successfully.", 1)[-1].strip()
-        if note:
-            notes.append(note)
+    try:
+        for a in c["agents"]:
+            before = _file_sha(os.path.join(AGENTS_PATH, a["filename"]))
+            body, code = _install_agent_payload(a["filename"], a["agent"])
+            if body.get("status") != "ok":
+                raise RuntimeError(f"{a['filename']}: {body.get('error')}")
+            done.append({"filename": a["filename"], "reviewed": card_reviewed(a["sha256"]), "needs": a["needs"],
+                         "put_in": before != a["sha256"], "agents": body.get("agents", [])})
+            note = body["message"].split("successfully.", 1)[-1].strip()
+            if note:
+                notes.append(note)
+    except Exception as e:
+        _agents_restore(snap)
+        try:
+            load_agents()
+        except Exception:
+            pass
+        return jsonify({"error": f"{c['title']} couldn't be inserted ({e}). Nothing was changed."}), 400
+    with _drive_lock:
+        d = _drive_read()
+        for a, row in zip(c["agents"], done):
+            if row["put_in"] or (isinstance(d.get(a["filename"]), dict) and d[a["filename"]].get("sha256") == a["sha256"]):
+                d[a["filename"]] = {"title": c["title"], "seed": c["seed"], "sha256": a["sha256"], "reviewed": row["reviewed"],
+                                    "inserted_at": datetime.now(timezone.utc).isoformat(),
+                                    "plays": (d.get(a["filename"]) or {}).get("plays", 0) if not row["put_in"] else 0,
+                                    "agents": row["agents"]}
+            # an agent that was already here, exactly, stays yours: the card didn't put it in, so eject won't take it
+        _drive_write(d)
+    there = [r["filename"] for r in done if not r["put_in"]]
     message = f"Inserted {c['title']}" + (f" ({len(done)} agents)." if len(done) > 1 else ".")
+    if there:
+        message += f" Already here, exactly: {', '.join(there)}."
     return jsonify({"status": "ok", "message": " ".join([message] + notes),
-                    "card": {"title": c["title"], "agents": done, "skipped": c["skipped"]}}), 200
+                    "card": {"title": c["title"], "agents": [{k: r[k] for k in ("filename", "reviewed", "needs")} for r in done],
+                             "skipped": c["skipped"]}}), 200
 
 
 @app.route("/agents", methods=["GET"])
@@ -3500,10 +3586,15 @@ def _install_agent_payload(safe_name, payload):
     Returns (json body, status). Shared by a dropped .py and an inserted card."""
     os.makedirs(AGENTS_PATH, exist_ok=True)
     filepath = os.path.join(AGENTS_PATH, safe_name)
-    previous_payload = None
+    previous_payload, previous_worked = None, []
     if os.path.exists(filepath):
         with open(filepath, "rb") as existing_file:
             previous_payload = existing_file.read()
+        # The agents the old file answers as. Only a file that worked is kept as a past version.
+        try:
+            previous_worked = sorted(_load_agent_from_file(filepath))
+        except Exception:
+            previous_worked = []
     _atomic_write_bytes(filepath, payload)
 
     # load_agents() swallows per-file errors (returns {} for a broken file), so it
@@ -3548,11 +3639,11 @@ def _install_agent_payload(safe_name, payload):
         }, 409)
 
     message = f"Agent {safe_name} imported successfully."
-    if previous_payload is not None and previous_payload != payload:
+    if previous_payload is not None and previous_payload != payload and previous_worked:
         k = _keep_past_version(safe_name, previous_payload)
         load_agents()
         message += (" The previous version stays available as "
-                    + ", ".join(f"{n}_v{k}" for n in sorted(loaded)) + ".")
+                    + ", ".join(_past_name(n, k) for n in sorted(previous_worked)) + ".")
     return ({"status": "ok", "message": message, "agents": sorted(loaded)}, 200)
 
 
