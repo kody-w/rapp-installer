@@ -13,11 +13,18 @@
 ## The pipeline at a glance
 
 ```
-branch  →  local checks  →  local preflight  →  push branch  →  CI preflight  →  release
- (never    (pytest, syntax)  (real install      (never main)    (7 fresh VMs:     (tag + merge
-  main)                       in a sandbox)                      win/mac/linux
-                                                                 × fresh/upgrade)   to main)
+branch  →  local checks  →  local preflight  →  push branch  →  CI preflight  →  release  →  served
+ (never    (pytest, syntax)  (real install      (never main)    (7 fresh VMs:     (tag + merge  (Pages bytes
+  main)                       in a sandbox,                      win/mac/linux      to main)      = the tag's,
+                              then a COPY of                     × fresh/upgrade)                 then field
+                              each real install:                                                  again)
+                              ring `field`)
 ```
+
+The release controller, `tools/controllers/grail_release_agent.py`, runs these
+steps as rings for one exact commit and refuses each ring until the ones before it
+are green: candidate, local, ring0, ring2, **field**, cards, review, ci; then
+`action=ready`. Its docstring lists every rule it enforces.
 
 Every stage runs the **real, unmodified installers** — the same bytes users run —
 against the candidate branch masquerading as `main` (a local bare repo + a
@@ -82,7 +89,11 @@ untagged (0.6.17–0.6.19), and installers that compared numbers could not tell.
    success. When a step fails, the installer puts the checkout back (HEAD, branch,
    tracked edits, stash) and checks it before printing "Nothing was changed"; if it
    cannot, it says what state the checkout is in and whether the edits are in
-   `git stash`. `--version vX.Y.Z` pins still check out the tag, as before.
+   `git stash`. The check decides, not the restore commands: an update that failed
+   before changing anything (say on a stale `.git/index.lock`, where the restore
+   commands fail too) says "Nothing was changed". When git's `index.lock` is there,
+   the installer names it and says it can be removed if no git program is running;
+   it never removes it. `--version vX.Y.Z` pins still check out the tag, as before.
 4. **Code changes only in the update step.** Launch never pulls or fetches. The
    installers change `~/.brainstem/src` in one place (`check_for_upgrade` +
    `install_brainstem` in `install.sh`; `Check-ForUpgrade` + `Install-Brainstem` in
@@ -165,6 +176,38 @@ portably prove ownership of the orphan and leaves it alone. Inspect retained log
 and stop only processes you can independently identify. The free-port check
 releases its socket before launch, so it is not an atomic port reservation.
 
+### Real machines: ring `field`
+
+Every install the steps above use is one we built. v0.6.20 passed all of them, and
+the first run of the public one-liner on a copy of the owner's real install still
+found three problems: the install's `origin` was another repository (so no release
+of ours would ever reach it), a 42-hour-old `.git/index.lock` made the update fail,
+and the failure message was wrong. So a real machine is a ring:
+
+```bash
+python3 tools/controllers/grail_release_agent.py action=run repo=. ring=field
+# installs="~/.brainstem /other/install"   real install roots (default ~/.brainstem)
+# installer=/path/install.sh               default: this checkout's install.sh
+# ack_not_following=/path                  an install you know won't get this release
+```
+
+For each install it only **reads** the real one (remote, HEAD, locks), makes a
+copy-on-write copy under the temp dir (`cp -c`; elsewhere it refuses a full copy
+unless `allow_copy=yes`), and runs the installer on the copy with a fake `HOME`
+and a free port that is never 7071. Shims make `lsof` find nothing (the real server
+on 7071 is never stopped), `open` do nothing, and `curl` refuse GitHub sign-in and
+send `localhost:7071` to the test port. When `/health` answers, it stops only the
+listener in its own session, then its own process group. It refuses when:
+
+- the installer's words disagree with the copy ("Nothing was changed" while HEAD
+  or status moved; "Upgrade complete: vX (sha)" the copy is not on; "may be a mix"
+  when nothing changed);
+- an install would not receive the release (its origin is not
+  kody-w/rapp-installer, or it is pinned elsewhere), unless you pass
+  `ack_not_following=<path>`, which goes into the evidence;
+- the update fails on the machine's own broken state (a stale git lock, an
+  unfinished merge), named so you can fix the machine.
+
 ## 4. Push the branch → CI preflight (~10 minutes, 7 real machines)
 
 ```bash
@@ -245,13 +288,20 @@ git checkout main
 bash tests/preflight_local.sh fresh    # this checkout == production now
 ```
 
-and confirm the served one-liner is the new bytes:
+then confirm the served one-liner is the release's bytes, and run it on copies of
+the real installs:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kody-w/rapp-installer/main/rapp_brainstem/VERSION
+python3 tools/controllers/grail_release_agent.py action=served repo=. tag="brainstem-v$VERSION"
 ```
 
-(The Pages copy at kody-w.github.io can lag raw.githubusercontent by a few minutes.)
+`served` refuses until the `install.sh` that GitHub Pages serves
+(`kody-w.github.io/rapp-installer/install.sh`, read with a cache-busting query)
+has the same sha256 as the tagged release's `install.sh`. The Pages copy can lag
+`main` by a few minutes, so run it again until it passes. It then runs ring
+`field` with exactly those served bytes, and each real install that follows
+rapp-installer must land on the tag's VERSION. The result is recorded in the
+evidence file against the tagged commit.
 
 ## 8. If production breaks anyway — rollback
 
