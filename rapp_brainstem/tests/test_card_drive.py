@@ -67,6 +67,11 @@ def drive(tmp_path, monkeypatch):
     return tmp_path
 
 
+def yes(card):
+    """The yes the page sends after you confirm: a fingerprint of exactly this card's agents."""
+    return bs._card_accept(bs.read_card_file(card))
+
+
 def post(client, route, data, **form):
     return client.post(route, data=dict(form, file=(BytesIO(data), "Hello-Card.card.html")),
                        content_type="multipart/form-data")
@@ -108,7 +113,7 @@ def test_an_update_keeps_the_old_version_without_running_it(client, drive, monke
     monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
     old = AGENT.replace(b"hello from a card", b"hello from the old card")
     (drive / NAME).write_bytes(old)
-    r = post(client, "/agents/import", card_file()).get_json()
+    r = post(client, "/agents/import", card_file(), accept=yes(card_file())).get_json()
     assert r["status"] == "ok" and "previous version is kept (version 1" in r["message"], r
     assert (drive / NAME).read_bytes() == AGENT and kept(drive, old)
     assert sorted(p.name for p in drive.glob("*_agent.py")) == ["basic_agent.py", NAME]   # nothing new among your files
@@ -404,10 +409,10 @@ def test_a_version_number_is_never_used_twice_and_each_records_what_replaced_it(
     monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
     v0 = AGENT.replace(b"hello from a card", b"v0")
     (drive / NAME).write_bytes(v0)
-    post(client, "/agents/import", card_file())                       # v0 kept as v1
+    post(client, "/agents/import", card_file(), accept=yes(card_file()))                       # v0 kept as v1
     client.post("/drive/eject", json={"filename": NAME})               # the card's agent out
     drop_py(client, v0)                                                # v0 dropped back, by hand
-    post(client, "/agents/import", card_file())                       # kept again: a new number, not v1 again
+    post(client, "/agents/import", card_file(), accept=yes(card_file()))                       # kept again: a new number, not v1 again
     h = history(drive)
     assert [(e["event"], e.get("version")) for e in h] == [("kept", 1), ("ejected", None), ("kept", 2)]
     assert h[2]["replaced_by"] == hashlib.sha256(AGENT).hexdigest() and h[2]["how"] == "card"
@@ -630,7 +635,7 @@ def test_eject_names_the_version_it_replaced_and_leaves_every_other_agent_alone(
     (drive / NAME).write_bytes(old)
     (drive / "weather_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Weather"))
     before = bs.load_agents()
-    post(client, "/agents/import", card_file())
+    post(client, "/agents/import", card_file(), accept=yes(card_file()))
     r = client.post("/drive/eject", json={"filename": NAME}).get_json()
     sha_old = hashlib.sha256(old).hexdigest()
     assert r["previous"] == [sha_old + ".py"] and f"agents/.past/{sha_old}.py" in r["message"]
@@ -643,9 +648,9 @@ def test_eject_names_the_version_it_replaced_and_leaves_every_other_agent_alone(
 def test_eject_never_mentions_a_version_the_card_did_not_replace(client, drive, monkeypatch):
     monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
     (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"X"))
-    post(client, "/agents/import", card_file())                        # X kept as v1
+    post(client, "/agents/import", card_file(), accept=yes(card_file()))                        # X kept as v1
     client.post("/drive/eject", json={"filename": NAME})
-    post(client, "/agents/import", card_file())                        # replaced nothing this time
+    post(client, "/agents/import", card_file(), accept=yes(card_file()))                        # replaced nothing this time
     r = client.post("/drive/eject", json={"filename": NAME}).get_json()
     assert r["previous"] == [] and r["message"] == "Ejected Hello Card."
 
@@ -689,7 +694,7 @@ def test_an_agent_that_calls_sys_exit_while_loading_never_breaks_all_or_nothing(
     (drive / "alpha_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Alpha").replace(b"hello from a card", b"mine"))
     alpha = AGENT.replace(b"HelloCard", b"Alpha")
     beta = AGENT.replace(b"HelloCard", b"Beta").replace(b"from agents.basic_agent", b"import sys; sys.exit(2)\nfrom agents.basic_agent")
-    r = post(client, "/agents/import", _two_agent_card(alpha, beta))
+    r = post(client, "/agents/import", _two_agent_card(alpha, beta), accept=yes(_two_agent_card(alpha, beta)))
     assert r.status_code == 400 and "back as they were" in r.get_json()["error"]
     assert b"mine" in (drive / "alpha_agent.py").read_bytes() and not (drive / "beta_agent.py").exists()
     assert bs.load_agents()["Alpha"].perform() == "mine"
@@ -750,9 +755,9 @@ def test_a_card_reinserted_after_an_edit_ejects_what_each_insertion_put_in(clien
     alpha = AGENT.replace(b"HelloCard", b"Alpha")
     beta = AGENT.replace(b"HelloCard", b"Beta")
     card = _two_agent_card(alpha, beta)
-    post(client, "/agents/import", card)
+    post(client, "/agents/import", card, accept=yes(card))
     (drive / "alpha_agent.py").write_bytes(alpha.replace(b"hello from a card", b"edited"))
-    post(client, "/agents/import", card, accept=ACCEPT)                 # repair: alpha back, beta already here
+    post(client, "/agents/import", card, accept=yes(card))              # repair: alpha back, beta already here
     r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
     assert r["removed"] == ["alpha_agent.py"] and r["still_in"] == ["beta_agent.py"]
     assert "Also in from another insertion of Two: beta_agent.py" in r["message"]
@@ -765,8 +770,9 @@ def test_an_update_card_that_changes_one_agent_ejects_what_it_put_in(client, dri
     monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
     alpha = AGENT.replace(b"HelloCard", b"Alpha")
     beta = AGENT.replace(b"HelloCard", b"Beta")
-    post(client, "/agents/import", _two_agent_card(alpha, beta))
-    post(client, "/agents/import", _two_agent_card(alpha.replace(b"hello from a card", b"v2"), beta), accept=ACCEPT)
+    post(client, "/agents/import", _two_agent_card(alpha, beta), accept=yes(_two_agent_card(alpha, beta)))
+    v2 = _two_agent_card(alpha.replace(b"hello from a card", b"v2"), beta)
+    assert post(client, "/agents/import", v2, accept=yes(v2)).get_json()["status"] == "ok"
     r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
     assert r["removed"] == ["alpha_agent.py"] and "agents/.past/" in r["message"]     # v1's alpha is named
     assert "Beta" in bs.load_agents()                                                 # v1's insertion put beta in
@@ -958,3 +964,20 @@ def test_still_in_never_names_a_file_that_is_gone_or_was_changed(client, drive, 
     (drive / "beta_agent.py").write_bytes(beta.replace(b"hello from a card", b"edited"))
     r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
     assert r["removed"] == ["alpha_agent.py"] and r["still_in"] == []
+
+
+def test_a_reviewed_card_that_would_replace_a_different_agent_needs_your_yes(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    mine = AGENT.replace(b"hello from a card", b"mine")
+    (drive / NAME).write_bytes(mine)
+    r = post(client, "/agents/import", card_file())
+    assert r.status_code == 400 and r.get_json()["needs_yes"] and "replace your" in r.get_json()["error"]
+    assert (drive / NAME).read_bytes() == mine
+    assert post(client, "/agents/import", card_file(), accept=ACCEPT).get_json()["status"] == "ok"
+    assert (drive / NAME).read_bytes() == AGENT
+
+
+def test_a_reviewed_card_whose_agents_are_new_or_already_here_needs_no_yes(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    assert post(client, "/agents/import", card_file()).get_json()["status"] == "ok"        # new
+    assert post(client, "/agents/import", card_file()).get_json()["status"] == "ok"        # already here, exactly

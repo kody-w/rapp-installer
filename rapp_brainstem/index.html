@@ -1821,7 +1821,7 @@
           : "couldn't check with RAR right now (offline)"));
         const missing = (a.needs && a.needs.missing) || [];
         if (missing.length) lines.push(`  needs ${missing.join(', ')}, which isn't set in .env yet`);
-        if (a.replaces) lines.push(`  updates your ${a.filename}; the version you have now stays available as an older version`);
+        if (a.replaces) lines.push(`  replaces your ${a.filename}; the version you have now is kept in agents/.past/ but no longer runs`);
         if (a.already) lines.push('  that exact agent is already here');
       }
       if (c.agents.some(a => a.reviewed !== true)) lines.push('', "Only insert it if you trust where it came from: its agent runs Python on this computer with your access. (A newer card can be fine and simply not be in this Brainstem's list yet.)");

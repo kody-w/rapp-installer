@@ -3524,6 +3524,12 @@ def _insert_card(data):
         return jsonify({"error": f"{c['title']} isn't in RAR's reviewed list as of this Brainstem release ({', '.join(unreviewed)}). "
                                  "Inserting it runs its code on this computer.",
                         "needs_yes": True, "card": _card_label(c)}), 400
+    # Replacing a different agent you have needs your yes too, even for a reviewed card.
+    replacing = [x["filename"] for x in _card_label(c)["agents"] if x["replaces"]]
+    if replacing and not accepted:
+        return jsonify({"error": f"{c['title']} would replace your {', '.join(replacing)} with different code. "
+                                 "The version you have now would be kept in agents/.past/, but would no longer run.",
+                        "needs_yes": True, "card": _card_label(c)}), 400
     with _agents_write_lock:
         return _insert_card_locked(c)
 
