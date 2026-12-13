@@ -7,6 +7,9 @@
 # but its final `main "$@"` line) into a throwaway $HOME whose clone URL is
 # redirected (git url.insteadOf) to a local bare repo, stubs only the heavy steps
 # (prerequisites, venv, pip, CLI wrapper, server launch), and runs the real main().
+# The installer itself runs the way users run it: `set -e` from its own first
+# lines, without -u or pipefail (this test's own strict mode is switched off
+# inside the installer's subshell).
 # Nothing here touches your ~/.brainstem, the network, or a port.
 
 set -euo pipefail
@@ -65,6 +68,8 @@ new_case() {
     printf 'class BasicAgent: pass\n' > "$UP/rapp_brainstem/agents/basic_agent.py"
     printf '# bundled\n' > "$UP/rapp_brainstem/agents/context_memory_agent.py"
     printf 'print("brainstem P")\n' > "$UP/rapp_brainstem/brainstem.py"
+    mkdir -p "$UP/rapp_brainstem/web"
+    printf '<html>P</html>\n' > "$UP/rapp_brainstem/web/index.html"
     git -C "$UP" add -A
     git -C "$UP" commit --quiet -m "release 0.6.19"
     git -C "$UP" tag brainstem-v0.6.19
@@ -101,10 +106,13 @@ snapshot() {
 }
 
 # Run the real main() with only the heavy steps stubbed. Extra arguments go to
-# main (e.g. --version). FAKE_GIT_FAIL=pull,reset makes those git subcommands fail.
+# main (e.g. --version). FAKE_GIT_FAIL=merge,reset makes those git subcommands fail
+# (only when called as `git <subcommand>`, which is how the update step calls them).
 run_installer() {
     set +e
     (
+        # Users run `curl ... | bash`: the installer's own `set -e`, no -u, no pipefail.
+        set +u +o pipefail
         export HOME="$CASE/home"
         cd "$CASE"
         # shellcheck disable=SC1090
@@ -189,48 +197,63 @@ check "never claims success" 'lacks "Upgrade complete" && lacks "Already up to d
 check "install untouched (commit, tree, stash, user files)" '[ "$(snapshot)" = "$BEFORE" ]'
 show_log_on_fail "$f0"
 
-# ── 4. Update step fails (pull and reset both fail) → truthful, restored ─────
+# ── 4. Update step fails (the fast-forward fails) → truthful, restored ───────
 echo "--- update step failure: truthful error, install as before ---"
 new_case updatefail
 f0=$FAIL
 A="$(head_of)"
 publish_commit D >/dev/null
 BEFORE="$(snapshot)"
-FAKE_GIT_FAIL=pull,reset run_installer
+FAKE_GIT_FAIL=merge run_installer
 check "exits 0 and launches the old commit" '[ "$RC" -eq 0 ] && has "STUB launch at $A"'
 check "says the update failed, in red, with the reason" \
-    'grep -qF $'"'"'\033[0;31m✗ Update failed: fatal: simulated reset failure'"'"' "$CASE/raw.log"'
+    'grep -qF $'"'"'\033[0;31m✗ Update failed: fatal: simulated merge failure'"'"' "$CASE/raw.log"'
 check "says nothing was changed" 'has "Nothing was changed — keeping your current install (v0.6.20, ${A:0:7})"'
 check "banner does not claim an install" 'has "Update failed (see above)" && lacks "installed!" && lacks "Upgrade complete" && lacks "Framework updated"'
 check "install exactly as before (tracked edits back from the stash)" '[ "$(snapshot)" = "$BEFORE" ]'
 show_log_on_fail "$f0"
 
-# ── 5. Pull "succeeds" but HEAD is not origin/main → never claims success ───
-echo "--- pull lands elsewhere (not on main): reported, not claimed ---"
+# ── 5. On another branch, behind main → that branch is fast-forwarded ──────
+echo "--- on a branch other than main, behind main: fast-forwarded, branch kept ---"
 new_case offmain
 f0=$FAIL
 A="$(head_of)"
 git -C "$UP" push --quiet "$BARE" main:dev
 git -C "$SRC" fetch --quiet origin
 git -C "$SRC" checkout --quiet -b dev --track origin/dev
-publish_commit E >/dev/null
-BEFORE="$(snapshot)"
+E="$(publish_commit E)"
 run_installer
-check "says the update failed, naming both commits" 'has "Update failed: HEAD is ${A:0:7} but origin/main is"'
-check "never claims success" 'lacks "Upgrade complete" && lacks "installed!" && lacks "Framework updated"'
-check "install exactly as before" '[ "$(snapshot)" = "$BEFORE" ]'
+check "HEAD is now origin/main, still on branch dev" '[ "$(head_of)" = "$E" ] && [ "$(git -C "$SRC" symbolic-ref --short HEAD)" = dev ]'
+check "reports the upgrade truthfully" 'has "Upgrade complete: v0.6.20 (${E:0:7})" && lacks "Update failed"'
+check "edited soul.md survived" 'grep -q USER-SOUL-EDIT "$SRC/rapp_brainstem/soul.md"'
 show_log_on_fail "$f0"
 
-# ── 6. Formerly pinned (detached HEAD), now unpinned → reset path updates ────
-echo "--- detached (formerly pinned) install: pull fails, reset lands on main ---"
+# ── 6. Formerly pinned (detached HEAD), now unpinned → lands on main ─────────
+echo "--- detached (formerly pinned) install: fast-forwards onto main ---"
 new_case detached
 f0=$FAIL
 git -C "$SRC" checkout --quiet brainstem-v0.6.19
 F="$(publish_commit F)"
 run_installer
-check "HEAD is now origin/main" '[ "$(head_of)" = "$F" ]'
+check "HEAD is now origin/main, on branch main" '[ "$(head_of)" = "$F" ] && [ "$(git -C "$SRC" symbolic-ref --short HEAD)" = main ]'
 check "reports the upgrade truthfully" 'has "Upgrade complete: v0.6.20 (${F:0:7})" && lacks "Update failed"'
 check "custom agent and .env survived" '[ -f "$SRC/rapp_brainstem/agents/my_custom_agent.py" ] && grep -q USER-ENV "$SRC/rapp_brainstem/.env"'
+check "edited soul.md survived" 'grep -q USER-SOUL-EDIT "$SRC/rapp_brainstem/soul.md"'
+show_log_on_fail "$f0"
+
+# ── 6b. Detached, but the local main has a commit of its own → main kept ─────
+echo "--- detached install whose local main has its own commit: main untouched ---"
+new_case detachedmain
+f0=$FAIL
+printf '# mine\n' >> "$SRC/rapp_brainstem/agents/basic_agent.py"
+git -C "$SRC" commit --quiet -am "user commit on main"
+M="$(head_of)"
+git -C "$SRC" checkout --quiet brainstem-v0.6.19
+G="$(publish_commit G)"
+run_installer
+check "HEAD is now origin/main (detached)" '[ "$(head_of)" = "$G" ] && ! git -C "$SRC" symbolic-ref -q HEAD >/dev/null'
+check "the local main still holds the user's commit" '[ "$(git -C "$SRC" rev-parse refs/heads/main)" = "$M" ]'
+check "reports the upgrade truthfully" 'has "Upgrade complete: v0.6.20 (${G:0:7})" && lacks "Update failed"'
 show_log_on_fail "$f0"
 
 # ── 7. Pinned install keeps working exactly as before ────────────────────────
@@ -254,8 +277,143 @@ rm "$SRC/rapp_brainstem/VERSION"
 run_installer
 check "exits 0" '[ "$RC" -eq 0 ]'
 check "VERSION is back and HEAD is origin/main" '[ -f "$SRC/rapp_brainstem/VERSION" ] && [ "$(head_of)" = "$A" ]'
-check "reports the repair truthfully" 'has "Upgrade complete: v0.6.20 (${A:0:7})" && lacks "Update failed"'
+check "reports the repair truthfully" 'has "Restored the missing rapp_brainstem/VERSION from ${A:0:7} (v0.6.20)" && has "Install repaired: v0.6.20 (${A:0:7})" && lacks "Update failed" && lacks "Upgrade complete"'
 check "user files survived" 'grep -q USER-SOUL-EDIT "$SRC/rapp_brainstem/soul.md" && grep -q USER-ENV "$SRC/rapp_brainstem/.env" && [ -f "$SRC/rapp_brainstem/agents/my_custom_agent.py" ]'
+show_log_on_fail "$f0"
+
+# ── 10. Local commit ahead of main → untouched, launched as it is ────────────
+echo "--- local commit ahead of main: untouched and launched ---"
+new_case ahead
+f0=$FAIL
+printf '# my local fix\n' >> "$SRC/rapp_brainstem/brainstem.py"
+git -C "$SRC" commit --quiet -am "user local commit"
+U="$(head_of)"
+printf 'LOCAL-EDIT\n' >> "$SRC/rapp_brainstem/agents/basic_agent.py"
+BEFORE="$(snapshot)"
+run_installer
+check "exits 0 and launches the user's commit" '[ "$RC" -eq 0 ] && has "STUB launch at $U"'
+check "says, in one plain line, why it was not updated" \
+    'has "Your install has its own commits that aren'"'"'t on main, so it wasn'"'"'t updated (v0.6.20, ${U:0:7})"'
+check "no alarm, no update, no false claim" \
+    'lacks "Update failed" && lacks "Could not check" && lacks "Nothing was changed" && lacks "Upgrade complete" && lacks "Backed up soul"'
+check "install untouched (commit, tree, stash, user files)" '[ "$(snapshot)" = "$BEFORE" ] && grep -q LOCAL-EDIT "$SRC/rapp_brainstem/agents/basic_agent.py"'
+show_log_on_fail "$f0"
+
+# ── 11. Diverged (own commit + new main) → untouched ─────────────────────────
+echo "--- diverged from main: untouched ---"
+new_case diverged
+f0=$FAIL
+printf '# my local fix\n' >> "$SRC/rapp_brainstem/agents/basic_agent.py"
+git -C "$SRC" commit --quiet -am "user local commit"
+U="$(head_of)"
+publish_commit H >/dev/null
+BEFORE="$(snapshot)"
+run_installer
+check "exits 0 and launches the user's commit" '[ "$RC" -eq 0 ] && has "STUB launch at $U"'
+check "says why it was not updated" 'has "Your install has its own commits that aren'"'"'t on main, so it wasn'"'"'t updated (v0.6.20, ${U:0:7})"'
+check "never claims or attempts an update" 'lacks "Upgrade complete" && lacks "Update failed" && lacks "Framework updated" && lacks "installed!"'
+check "install untouched; the user's commit is still main" '[ "$(snapshot)" = "$BEFORE" ] && [ "$(git -C "$SRC" rev-parse refs/heads/main)" = "$U" ]'
+show_log_on_fail "$f0"
+
+# ── 11b. No history in common with main → untouched ─────────────────────────
+echo "--- no history in common with main: untouched ---"
+new_case unrelated
+f0=$FAIL
+U="$(head_of)"
+OTHER="$CASE/other"
+git -C "$CASE" init --quiet -b main other
+printf '0.6.21\n' > "$OTHER/VERSION"
+git -C "$OTHER" add -A
+git -C "$OTHER" commit --quiet -m "unrelated root"
+git -C "$OTHER" push --quiet --force "$BARE" main
+BEFORE="$(snapshot)"
+run_installer
+check "exits 0 and launches the install as it is" '[ "$RC" -eq 0 ] && has "STUB launch at $U"'
+check "says why it was not updated" 'has "Your install shares no history with main, so it wasn'"'"'t updated (v0.6.20, ${U:0:7})"'
+check "install untouched" '[ "$(snapshot)" = "$BEFORE" ] && lacks "Upgrade complete"'
+show_log_on_fail "$f0"
+
+# ── 12. pull.rebase=true and merge.ff=false → still a pure fast-forward ──────
+echo "--- pull.rebase=true / merge.ff=false: still a pure fast-forward ---"
+new_case rebasecfg
+f0=$FAIL
+git config --global pull.rebase true
+git config --global merge.ff false
+A="$(head_of)"
+printf 'LOCAL-EDIT\n' >> "$SRC/rapp_brainstem/agents/basic_agent.py"
+J="$(publish_commit J)"
+run_installer
+check "HEAD is exactly origin/main (no rebase, no merge commit)" '[ "$(head_of)" = "$J" ] && [ "$(git -C "$SRC" rev-parse refs/heads/main)" = "$J" ]'
+check "the old commit is an ancestor (a fast-forward)" 'git -C "$SRC" merge-base --is-ancestor "$A" HEAD'
+check "tracked edits are back in the tree, nothing left in the stash" \
+    'grep -q LOCAL-EDIT "$SRC/rapp_brainstem/agents/basic_agent.py" && grep -q USER-SOUL-EDIT "$SRC/rapp_brainstem/soul.md" && [ -z "$(git -C "$SRC" stash list)" ]'
+check "reports the upgrade truthfully" 'has "Upgrade complete: v0.6.20 (${J:0:7})" && lacks "Update failed"'
+show_log_on_fail "$f0"
+
+# ── 13. Edits clash with the update → updated, edits kept in the stash ───────
+echo "--- tracked edit clashes with the update: updated, edits said to be in the stash ---"
+new_case clash
+f0=$FAIL
+printf '# MY-CLASHING-EDIT\n' >> "$SRC/rapp_brainstem/brainstem.py"
+K="$(publish_commit K)"
+run_installer
+check "HEAD is origin/main and its code runs (no conflict markers)" \
+    '[ "$(head_of)" = "$K" ] && grep -q "brainstem K" "$SRC/rapp_brainstem/brainstem.py" && ! grep -q "<<<<<<<" "$SRC/rapp_brainstem/brainstem.py"'
+check "says the edits clash and are in git stash" 'has "clash with this update" && has "git stash list"'
+check "the edit is in the stash" '[ "$(git -C "$SRC" stash list | wc -l | tr -d " ")" = 1 ] && git -C "$SRC" stash show -p | grep -q MY-CLASHING-EDIT'
+check "soul.md edit and .env survived" 'grep -q USER-SOUL-EDIT "$SRC/rapp_brainstem/soul.md" && grep -q USER-ENV "$SRC/rapp_brainstem/.env"'
+check "reports the upgrade (HEAD is the target)" 'has "Upgrade complete: v0.6.20 (${K:0:7})" && lacks "Update failed"'
+show_log_on_fail "$f0"
+
+# ── 14. git fails part-way through the update → tree restored, honest ────────
+echo "--- update fails part-way (unwritable dir): restored, stash popped, honest ---"
+new_case partial
+f0=$FAIL
+A="$(head_of)"
+printf 'print("brainstem L")\n' > "$UP/rapp_brainstem/brainstem.py"
+printf '<html>L</html>\n' > "$UP/rapp_brainstem/web/index.html"
+git -C "$UP" commit --quiet -am "change L"
+git -C "$UP" push --quiet "$BARE" main
+BEFORE="$(snapshot)"
+chmod a-w "$SRC/rapp_brainstem/web"
+run_installer
+chmod u+w "$SRC/rapp_brainstem/web"
+check "exits 0 and launches the old commit" '[ "$RC" -eq 0 ] && has "STUB launch at $A"'
+check "says the update failed, with git's reason" 'has "Update failed: error: unable to unlink"'
+check "says nothing was changed, and it is true" \
+    'has "Nothing was changed — keeping your current install (v0.6.20, ${A:0:7})" && [ "$(snapshot)" = "$BEFORE" ]'
+check "the old code is on disk, not a mix" \
+    'grep -q "brainstem A" "$SRC/rapp_brainstem/brainstem.py" && grep -q "<html>P</html>" "$SRC/rapp_brainstem/web/index.html"'
+check "stash was popped (the edit is in the tree, stash empty)" 'grep -q USER-SOUL-EDIT "$SRC/rapp_brainstem/soul.md" && [ -z "$(git -C "$SRC" stash list)" ]'
+check "never claims success" 'lacks "Upgrade complete" && lacks "installed!" && has "Update failed (see above)"'
+show_log_on_fail "$f0"
+
+# ── 15. Restoring itself fails → says so, never "Nothing was changed" ────────
+echo "--- update and restore both fail: says so, points at the stash ---"
+new_case norestore
+f0=$FAIL
+A="$(head_of)"
+publish_commit M >/dev/null
+FAKE_GIT_FAIL=merge,reset run_installer
+check "says it could not be put back" 'has "could not be put back exactly as it was"'
+check "never claims nothing was changed or success" 'lacks "Nothing was changed" && lacks "Upgrade complete" && lacks "installed!"'
+check "says the edits are in git stash, and they are" \
+    'has "Your edits to tracked files are saved in git stash" && git -C "$SRC" stash show -p | grep -q USER-SOUL-EDIT'
+show_log_on_fail "$f0"
+
+# ── 16. Offline and VERSION missing → no crash, truthful, untouched ──────────
+echo "--- offline and VERSION missing: truthful, untouched, launched ---"
+new_case offnover
+f0=$FAIL
+A="$(head_of)"
+rm "$SRC/rapp_brainstem/VERSION"
+mv "$BARE" "$BARE.unreachable"
+BEFORE="$(snapshot)"
+run_installer
+check "exits 0 and launches the install as it is" '[ "$RC" -eq 0 ] && has "STUB launch at $A"'
+check "says the check failed and nothing was changed" \
+    'has "Could not check for updates: fatal:" && has "Nothing was changed — starting your current install (v?, ${A:0:7})"'
+check "install untouched" '[ "$(snapshot)" = "$BEFORE" ] && [ ! -e "$SRC/rapp_brainstem/VERSION" ]'
 show_log_on_fail "$f0"
 
 # ── 9. Launch never changes code ─────────────────────────────────────────────
@@ -266,6 +424,18 @@ check "install.ps1 Launch-Brainstem runs no git pull/fetch/reset/checkout" \
     '! awk "/^function Launch-Brainstem/{f=1} /^function Main/{f=0} f" "$REPO_ROOT/install.ps1" | grep -Eq "git[^|;]*(pull|fetch|reset|checkout)"'
 check "installers no longer decide by comparing version numbers" \
     '! grep -Eq "version_gt|Compare-SemVer|REMOTE_VERSION_URL" "$INSTALLER" "$REPO_ROOT/install.ps1"'
+
+# install.ps1 cannot run here (no PowerShell), so pin its update method statically:
+# an ancestor check, a fast-forward, and no reset onto the target or `git pull`.
+PS1="$REPO_ROOT/install.ps1"
+check "install.ps1 never hard-resets onto FETCH_HEAD or origin/main" \
+    '! grep -Eiq "reset[^\"]*--hard[^\"]*(FETCH_HEAD|origin/main)|\"reset\", *\"--hard\", *\"(FETCH_HEAD|origin/main)" "$PS1"'
+check "install.ps1 decides with an ancestor check" 'grep -q "\"merge-base\", \"--is-ancestor\"" "$PS1"'
+check "install.ps1 updates by fast-forward only" 'grep -q "\"merge\", \"--ff-only\"" "$PS1"'
+code_of() { grep -v '^[[:space:]]*#' "$1"; }
+check "install.ps1 has no git pull" '! code_of "$PS1" | grep -Eq "git +pull|\"pull\""'
+check "install.sh has no git pull and no reset onto origin/main" \
+    '! code_of "$INSTALLER" | grep -Eq "git +pull|reset[^\"]*--hard[^\"]*(FETCH_HEAD|origin/main)"'
 
 echo ""
 echo "=== update decision: $PASS passed, $FAIL failed ==="

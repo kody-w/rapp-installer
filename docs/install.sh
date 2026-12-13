@@ -16,6 +16,9 @@ PIN_VERSION=""
 UPDATE_TARGET=""
 UPDATE_ERROR=""
 UPDATE_FAILED=false
+# UPDATE_SKIPPED: the install has commits of its own (or no history in common with
+# main), so it was deliberately left as it is.
+UPDATE_SKIPPED=false
 
 # Colors
 RED='\033[0;31m'
@@ -140,19 +143,53 @@ fetch_origin_main() {
     return 0
 }
 
+# A VERSION file's number, trimmed ("?" when the file is missing or empty).
+read_version() {
+    local v=""
+    if [ -f "$1" ]; then v=$(tr -d '[:space:]' < "$1" 2>/dev/null) || v=""; fi
+    [ -n "$v" ] || v="?"
+    printf '%s' "$v"
+}
+
+# How the install's HEAD ($1) stands against the fetched origin/main ($2):
+#   same      — the same commit
+#   behind    — HEAD is a strict ancestor of origin/main: a pure fast-forward
+#   own       — HEAD has commits that are not on main (ahead, or diverged)
+#   unrelated — no history in common (or no HEAD at all)
+update_relation() {
+    local src="$BRAINSTEM_HOME/src" head="$1" target="$2"
+    if [ -z "$head" ] || [ -z "$target" ]; then
+        echo unrelated
+    elif [ "$head" = "$target" ]; then
+        echo same
+    elif git -C "$src" merge-base --is-ancestor "$head" "$target" >/dev/null 2>&1; then
+        echo behind
+    elif git -C "$src" merge-base "$head" "$target" >/dev/null 2>&1; then
+        echo own
+    else
+        echo unrelated
+    fi
+}
+
+# The one line for an install that is not updated because it is not behind main.
+say_not_updated() {
+    local rel="$1" ver="$2" sha="$3"
+    if [ "$rel" = "own" ]; then
+        echo -e "  ${CYAN}ℹ${NC} Your install has its own commits that aren't on main, so it wasn't updated (v${ver}, $(short_sha "$sha")). Starting it as it is."
+    else
+        echo -e "  ${CYAN}ℹ${NC} Your install shares no history with main, so it wasn't updated (v${ver}, $(short_sha "$sha")). Starting it as it is."
+    fi
+}
+
 # Decide whether an unpinned git install needs updating — by COMMIT, never by
 # version number (a number can be reused, and main can move without a bump).
+# Only an install strictly behind origin/main is updated; one with its own
+# commits is left exactly as it is.
 # Returns 0 to run the update step, 1 to launch the current install as it is.
 check_for_upgrade() {
     local version_file="$BRAINSTEM_HOME/src/rapp_brainstem/VERSION"
-
-    # No VERSION file — the checkout is broken; let the update step repair it.
-    if [ ! -f "$version_file" ]; then
-        return 0
-    fi
-
-    local local_version local_sha remote_version
-    local_version=$(cat "$version_file" 2>/dev/null | tr -d '[:space:]')
+    local local_version local_sha remote_version rel
+    local_version=$(read_version "$version_file")
     local_sha=$(git -C "$BRAINSTEM_HOME/src" rev-parse --verify --quiet HEAD 2>/dev/null) || local_sha=""
 
     if ! fetch_origin_main; then
@@ -168,15 +205,30 @@ check_for_upgrade() {
     echo -e "  Local:  ${CYAN}v${local_version} ($(short_sha "$local_sha"))${NC}"
     echo -e "  Remote: ${CYAN}v${remote_version:-?} ($(short_sha "$UPDATE_TARGET"), origin/main)${NC}"
 
-    if [ -n "$local_sha" ] && [ "$local_sha" = "$UPDATE_TARGET" ]; then
-        echo ""
-        echo -e "  ${GREEN}✓ Already up to date (v${local_version}, $(short_sha "$local_sha"))${NC}"
-        echo ""
-        return 1  # no update needed
-    fi
-
-    echo -e "  ${YELLOW}⬆${NC} Update available: v${local_version} ($(short_sha "$local_sha")) → v${remote_version:-?} ($(short_sha "$UPDATE_TARGET"))"
-    return 0
+    rel=$(update_relation "$local_sha" "$UPDATE_TARGET")
+    case "$rel" in
+        same)
+            if [ -f "$version_file" ]; then
+                echo ""
+                echo -e "  ${GREEN}✓ Already up to date (v${local_version}, $(short_sha "$local_sha"))${NC}"
+                echo ""
+                return 1  # no update needed
+            fi
+            # Same commit but VERSION is gone — the update step restores it.
+            echo -e "  ${YELLOW}⚠${NC} rapp_brainstem/VERSION is missing — restoring it from $(short_sha "$local_sha")"
+            return 0
+            ;;
+        behind)
+            echo -e "  ${YELLOW}⬆${NC} Update available: v${local_version} ($(short_sha "$local_sha")) → v${remote_version:-?} ($(short_sha "$UPDATE_TARGET"))"
+            return 0
+            ;;
+        *)
+            echo ""
+            say_not_updated "$rel" "$local_version" "$local_sha"
+            echo ""
+            return 1
+            ;;
+    esac
 }
 
 check_prereqs() {
@@ -299,6 +351,150 @@ maybe_refresh_soul() {
     return 0
 }
 
+# Update the checkout (the current directory) from OLD_HEAD to TARGET_SHA by a
+# pure fast-forward. Never `git pull` (it obeys pull.rebase), never a reset to
+# the target, so no commit of the user's is ever dropped. Tracked edits are
+# stashed only if there are any and given back afterwards.
+# On any failure the tree is put back exactly (HEAD, branch, tracked status,
+# stash) and checked before "Nothing was changed" is printed; if it cannot be
+# put back, that is said instead.
+# Uses the caller's OLD_HEAD, TARGET_SHA, LOCAL_VER, VERSION_REPAIRED; sets
+# NEW_HEAD and UPDATE_FAILED.
+fast_forward_to_target() {
+    local old_symref="" old_main="" main_touched=false before_status="" err=""
+    local stashed=false stash_before="" stash_after="" failed=false
+
+    old_symref=$(git symbolic-ref -q HEAD 2>/dev/null) || old_symref=""
+    if ! before_status=$(git status --porcelain --untracked-files=no 2>/dev/null); then
+        err="git status failed"
+        UPDATE_FAILED=true
+        NEW_HEAD="$OLD_HEAD"
+        echo -e "  ${RED}✗ Update failed: ${err}${NC}"
+        echo -e "  ${RED}  Nothing was changed — keeping your current install (v${LOCAL_VER}, $(short_sha "$OLD_HEAD")).${NC}"
+        return 1
+    fi
+
+    # 1. Set tracked edits aside, only if there are any.
+    if [ -n "$before_status" ]; then
+        stash_before=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || stash_before=""
+        if ! err=$(git stash --quiet 2>&1); then
+            failed=true
+            err=$(git_error_reason "$err"); [ -n "$err" ] || err="git stash failed"
+        fi
+        stash_after=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || stash_after=""
+        if [ -n "$stash_after" ] && [ "$stash_after" != "$stash_before" ]; then
+            stashed=true
+        elif [ "$failed" != true ]; then
+            failed=true
+            err="git stash did not save your edits"
+        fi
+    fi
+
+    # 2. Fast-forward. On a branch: merge --ff-only. On a detached HEAD (a
+    #    formerly pinned install): land on main — unless a local main has commits
+    #    of its own, which stays untouched while HEAD moves to the target.
+    if [ "$failed" != true ]; then
+        if [ -n "$old_symref" ]; then
+            if ! err=$(git merge --ff-only --quiet "$TARGET_SHA" 2>&1); then
+                failed=true
+                err=$(git_error_reason "$err"); [ -n "$err" ] || err="git merge --ff-only failed"
+            fi
+        else
+            old_main=$(git rev-parse --verify --quiet refs/heads/main 2>/dev/null) || old_main=""
+            if [ -z "$old_main" ] || git merge-base --is-ancestor "$old_main" "$TARGET_SHA" >/dev/null 2>&1; then
+                main_touched=true
+                if ! err=$(git checkout -q -B main "$TARGET_SHA" 2>&1); then
+                    failed=true
+                    err=$(git_error_reason "$err"); [ -n "$err" ] || err="git checkout failed"
+                fi
+            elif ! err=$(git checkout -q --detach "$TARGET_SHA" 2>&1); then
+                failed=true
+                err=$(git_error_reason "$err"); [ -n "$err" ] || err="git checkout failed"
+            fi
+        fi
+    fi
+
+    NEW_HEAD=$(git rev-parse --verify --quiet HEAD 2>/dev/null) || NEW_HEAD=""
+    if [ "$failed" != true ] && [ "$NEW_HEAD" != "$TARGET_SHA" ]; then
+        failed=true
+        err="HEAD is $(short_sha "$NEW_HEAD") but origin/main is $(short_sha "$TARGET_SHA")"
+    fi
+
+    if [ "$failed" != true ]; then
+        echo -e "  ${GREEN}✓${NC} Framework updated"
+        # 3. Give the tracked edits back.
+        if [ "$stashed" = true ] && ! git stash pop --quiet >/dev/null 2>&1; then
+            # The stash entry is kept when a pop fails. Put the tree back to the
+            # updated commit so it runs, and say where the edits are.
+            local stash_now=""
+            stash_now=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || stash_now=""
+            if [ "$stash_now" = "$stash_after" ] && git reset --quiet --hard HEAD >/dev/null 2>&1; then
+                echo -e "  ${YELLOW}⚠${NC} Your edits to tracked files clash with this update, so they were not re-applied."
+                echo -e "    They are saved in git stash (cd ~/.brainstem/src && git stash list); your soul, .env and custom agents are restored below."
+            else
+                echo -e "  ${YELLOW}⚠${NC} Re-applying your edits to tracked files failed part-way."
+                echo -e "    Check ~/.brainstem/src with git status and git stash list."
+            fi
+        fi
+        return 0
+    fi
+
+    # 4. Failure: put everything back exactly as it was.
+    UPDATE_FAILED=true
+    echo -e "  ${RED}✗ Update failed: ${err}${NC}"
+    local restored=true now_head="" now_symref="" now_status="" now_stash="" now_main=""
+    if [ -z "$old_symref" ]; then
+        git update-ref --no-deref HEAD "$OLD_HEAD" >/dev/null 2>&1 || restored=false
+        if [ "$main_touched" = true ]; then
+            if [ -n "$old_main" ]; then
+                git update-ref refs/heads/main "$old_main" >/dev/null 2>&1 || restored=false
+            elif git rev-parse --verify --quiet refs/heads/main >/dev/null 2>&1; then
+                git update-ref -d refs/heads/main >/dev/null 2>&1 || restored=false
+            fi
+        fi
+    fi
+    # A hard reset is safe only while the tracked edits are in the stash (or there
+    # were none). If the stash itself saved nothing, git never touched the tree.
+    if [ "$stashed" = true ] || [ -z "$before_status" ]; then
+        git reset --quiet --hard "$OLD_HEAD" >/dev/null 2>&1 || restored=false
+    fi
+    if [ "$restored" = true ] && [ "$stashed" = true ]; then
+        git stash pop --index --quiet >/dev/null 2>&1 || restored=false
+    fi
+
+    # Check it, rather than assume it.
+    now_head=$(git rev-parse --verify --quiet HEAD 2>/dev/null) || now_head=""
+    now_symref=$(git symbolic-ref -q HEAD 2>/dev/null) || now_symref=""
+    now_status=$(git status --porcelain --untracked-files=no 2>/dev/null) || now_status="(git status failed)"
+    now_stash=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || now_stash=""
+    [ "$now_head" = "$OLD_HEAD" ] || restored=false
+    [ "$now_symref" = "$old_symref" ] || restored=false
+    [ "$now_status" = "$before_status" ] || restored=false
+    if [ "$stashed" = true ] && [ "$now_stash" != "$stash_before" ]; then restored=false; fi
+    if [ "$main_touched" = true ]; then
+        now_main=$(git rev-parse --verify --quiet refs/heads/main 2>/dev/null) || now_main=""
+        [ "$now_main" = "$old_main" ] || restored=false
+    fi
+    NEW_HEAD="$now_head"
+
+    if [ "$restored" = true ]; then
+        if [ "$VERSION_REPAIRED" = true ]; then
+            echo -e "  ${RED}  Nothing else was changed — keeping your current install (v${LOCAL_VER}, $(short_sha "$OLD_HEAD")).${NC}"
+        else
+            echo -e "  ${RED}  Nothing was changed — keeping your current install (v${LOCAL_VER}, $(short_sha "$OLD_HEAD")).${NC}"
+        fi
+    else
+        local where="${now_symref#refs/heads/}"
+        [ -n "$where" ] || where="detached"
+        echo -e "  ${RED}  It could not be put back exactly as it was: ~/.brainstem/src is at $(short_sha "$now_head") (${where}), and its files may be a mix of the two versions.${NC}"
+        if [ "$stashed" = true ] && [ "$now_stash" = "$stash_after" ]; then
+            echo -e "  ${RED}  Your edits to tracked files are saved in git stash (cd ~/.brainstem/src && git stash list).${NC}"
+        fi
+        echo -e "  ${RED}  See it with: cd ~/.brainstem/src && git status${NC}"
+    fi
+    return 1
+}
+
 install_brainstem() {
     echo ""
     echo "Installing RAPP Brainstem..."
@@ -333,6 +529,7 @@ install_brainstem() {
                 echo "  Switching v${LOCAL_VER} → v${TARGET_VER}..."
             fi
         else
+            LOCAL_VER=$(read_version "$LOCAL_VERSION_FILE")
             OLD_HEAD=$(git -C "$BRAINSTEM_HOME/src" rev-parse --verify --quiet HEAD 2>/dev/null) || OLD_HEAD=""
             # check_for_upgrade normally fetched already; fetch here if it did not.
             if [ -z "$UPDATE_TARGET" ] && ! fetch_origin_main; then
@@ -344,11 +541,18 @@ install_brainstem() {
                 TARGET_VER=$(git -C "$BRAINSTEM_HOME/src" show "${TARGET_SHA}:rapp_brainstem/VERSION" 2>/dev/null | tr -d '[:space:]') || TARGET_VER=""
                 echo "  Local:  v${LOCAL_VER} ($(short_sha "$OLD_HEAD"))"
                 echo "  Target: v${TARGET_VER:-?} ($(short_sha "$TARGET_SHA"), origin/main)"
-                if [ -n "$OLD_HEAD" ] && [ "$OLD_HEAD" = "$TARGET_SHA" ] && [ -f "$LOCAL_VERSION_FILE" ]; then
+                # Only an install strictly behind origin/main is updated (or, on the
+                # same commit, repaired when its VERSION file is missing).
+                local REL
+                REL=$(update_relation "$OLD_HEAD" "$TARGET_SHA")
+                if [ "$REL" = same ] && [ -f "$LOCAL_VERSION_FILE" ]; then
                     echo -e "  ${GREEN}✓${NC} Already up to date (v${LOCAL_VER}, $(short_sha "$OLD_HEAD"))"
-                else
+                elif [ "$REL" = same ] || [ "$REL" = behind ]; then
                     NEEDS_UPDATE=true
                     echo "  Updating v${LOCAL_VER} ($(short_sha "$OLD_HEAD")) → v${TARGET_VER:-?} ($(short_sha "$TARGET_SHA"))..."
+                else
+                    say_not_updated "$REL" "$LOCAL_VER" "$OLD_HEAD"
+                    UPDATE_SKIPPED=true
                 fi
             fi
         fi
@@ -366,18 +570,14 @@ install_brainstem() {
             fi
             echo -e "  ${GREEN}✓${NC} Backed up soul, agents, config"
 
-            # 2. Fetch and checkout target version.
-            # Guard the fetch: offline (or a black-holed github) must not abort the
-            # whole script under `set -e` — we fall back to whatever is already local.
+            # 2. Move to the target: the pinned tag, or (unpinned) origin/main by a
+            # pure fast-forward. Guard every git call: a failure must not abort the
+            # whole script under `set -e`.
             cd "$BRAINSTEM_HOME/src"
-            # Note whether `git stash` really made a new entry, so a failed update can
-            # hand the user's tracked edits back instead of leaving them in the stash.
-            local STASH_BEFORE="" STASH_AFTER=""
-            STASH_BEFORE=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || STASH_BEFORE=""
-            git stash --quiet 2>/dev/null || true
-            STASH_AFTER=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || STASH_AFTER=""
-            git fetch origin --tags --quiet 2>/dev/null || true
+            local NEW_HEAD="" VERSION_REPAIRED=false
             if [ -n "$PIN_VERSION" ]; then
+                git stash --quiet 2>/dev/null || true
+                git fetch origin --tags --quiet 2>/dev/null || true
                 # Resolve the pin against every tag form we ship: the documented
                 # v0.6.0 UX, a bare 0.6.0, and the actual release tag brainstem-v0.6.0.
                 TAG_REF=""
@@ -393,36 +593,26 @@ install_brainstem() {
                     exit 1
                 fi
             else
-                # The same safe sequence as always: pull, else hard-reset to origin/main.
-                # Then VERIFY — the update only counts if HEAD is now origin/main.
-                local PULL_ERR="" RESET_ERR="" NEW_HEAD="" FINAL_TARGET="" REASON=""
-                if PULL_ERR=$(git pull --quiet 2>&1); then
-                    PULL_ERR=""
-                elif RESET_ERR=$(git reset --hard origin/main --quiet 2>&1); then
-                    RESET_ERR=""
-                else
-                    [ -n "$RESET_ERR" ] || RESET_ERR="git reset --hard origin/main failed"
-                fi
-                NEW_HEAD=$(git rev-parse --verify --quiet HEAD 2>/dev/null) || NEW_HEAD=""
-                FINAL_TARGET=$(git rev-parse --verify --quiet refs/remotes/origin/main 2>/dev/null) || FINAL_TARGET=""
-                if [ -n "$NEW_HEAD" ] && [ "$NEW_HEAD" = "$FINAL_TARGET" ]; then
-                    echo -e "  ${GREEN}✓${NC} Framework updated"
-                else
-                    UPDATE_FAILED=true
-                    REASON=$(git_error_reason "$RESET_ERR")
-                    [ -n "$REASON" ] || REASON=$(git_error_reason "$PULL_ERR")
-                    [ -n "$REASON" ] || REASON="HEAD is $(short_sha "$NEW_HEAD") but origin/main is $(short_sha "$FINAL_TARGET") (local commits, or not on the main branch)"
-                    echo -e "  ${RED}✗ Update failed: ${REASON}${NC}"
-                    if [ -n "$NEW_HEAD" ] && [ "$NEW_HEAD" = "$OLD_HEAD" ]; then
-                        # Nothing moved. Give back the edits the stash took, so the
-                        # install is exactly as it was (only onto a clean tree).
-                        if [ -n "$STASH_AFTER" ] && [ "$STASH_AFTER" != "$STASH_BEFORE" ] && git diff --quiet HEAD -- 2>/dev/null; then
-                            git stash pop --quiet >/dev/null 2>&1 || echo -e "  ${YELLOW}⚠${NC} Your local edits are kept in git stash (cd ~/.brainstem/src && git stash list)"
-                        fi
-                        echo -e "  ${RED}  Nothing was changed — keeping your current install (v${LOCAL_VER}, $(short_sha "$OLD_HEAD")).${NC}"
+                # A missing VERSION file is restored from the current commit first,
+                # so the stash below never carries its deletion.
+                if [ ! -f "$LOCAL_VERSION_FILE" ]; then
+                    if git cat-file -e "HEAD:rapp_brainstem/VERSION" 2>/dev/null \
+                        && git checkout --quiet HEAD -- rapp_brainstem/VERSION 2>/dev/null \
+                        && [ -f "$LOCAL_VERSION_FILE" ]; then
+                        VERSION_REPAIRED=true
+                        LOCAL_VER=$(read_version "$LOCAL_VERSION_FILE")
+                        echo -e "  ${GREEN}✓${NC} Restored the missing rapp_brainstem/VERSION from $(short_sha "$OLD_HEAD") (v${LOCAL_VER})"
+                    elif [ "$OLD_HEAD" = "$TARGET_SHA" ]; then
+                        UPDATE_FAILED=true
+                        echo -e "  ${RED}✗ Update failed: could not restore the missing rapp_brainstem/VERSION from $(short_sha "$OLD_HEAD")${NC}"
                     else
-                        echo -e "  ${RED}  ~/.brainstem/src is at $(short_sha "$NEW_HEAD"), not origin/main ($(short_sha "$FINAL_TARGET")).${NC}"
+                        echo -e "  ${YELLOW}⚠${NC} Could not restore the missing rapp_brainstem/VERSION from $(short_sha "$OLD_HEAD"); updating anyway"
                     fi
+                fi
+                if [ "$OLD_HEAD" = "$TARGET_SHA" ]; then
+                    NEW_HEAD="$OLD_HEAD"
+                elif ! fast_forward_to_target; then
+                    UPDATE_FAILED=true
                 fi
             fi
 
@@ -430,7 +620,8 @@ install_brainstem() {
             # soul.md: refresh it only when the pre-upgrade file was an unmodified
             # historical default (issue #40); any customization is preserved as-is.
             if [ -f "$BACKUP/soul.md" ]; then
-                if ! maybe_refresh_soul "$BACKUP/soul.md" "$SOUL_FILE"; then
+                # Only after a real update; a failed one keeps the user's soul as is.
+                if [ "$UPDATE_FAILED" = true ] || ! maybe_refresh_soul "$BACKUP/soul.md" "$SOUL_FILE"; then
                     cp "$BACKUP/soul.md" "$SOUL_FILE"
                 fi
             fi
@@ -465,10 +656,14 @@ install_brainstem() {
             rm -rf "$BACKUP"
             if [ -n "$PIN_VERSION" ]; then
                 echo -e "  ${GREEN}✓${NC} Pinned to v${TARGET_VER}"
-            elif [ "$UPDATE_FAILED" != true ]; then
+            elif [ "$UPDATE_FAILED" != true ] && [ -n "$NEW_HEAD" ] && [ "$NEW_HEAD" = "$TARGET_SHA" ]; then
                 local NEW_VER
-                NEW_VER=$(cat "$LOCAL_VERSION_FILE" 2>/dev/null | tr -d '[:space:]')
-                echo -e "  ${GREEN}✓${NC} Upgrade complete: v${NEW_VER} ($(short_sha "$NEW_HEAD"))"
+                NEW_VER=$(read_version "$LOCAL_VERSION_FILE")
+                if [ "$NEW_HEAD" = "$OLD_HEAD" ]; then
+                    echo -e "  ${GREEN}✓${NC} Install repaired: v${NEW_VER} ($(short_sha "$NEW_HEAD"))"
+                else
+                    echo -e "  ${GREEN}✓${NC} Upgrade complete: v${NEW_VER} ($(short_sha "$NEW_HEAD"))"
+                fi
             fi
         fi
     else
@@ -915,12 +1110,14 @@ main() {
     export PATH="$BRAINSTEM_BIN:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
     local installed_version
-    installed_version=$(cat "$BRAINSTEM_HOME/src/rapp_brainstem/VERSION" 2>/dev/null | tr -d '[:space:]')
+    installed_version=$(read_version "$BRAINSTEM_HOME/src/rapp_brainstem/VERSION")
 
     echo ""
     echo "═══════════════════════════════════════════════════"
     if [ "$UPDATE_FAILED" = true ]; then
         echo -e "  ${RED}✗ Update failed (see above) — starting RAPP Brainstem v${installed_version} as it is on disk${NC}"
+    elif [ "$UPDATE_SKIPPED" = true ]; then
+        echo -e "  ${CYAN}ℹ Not updated (see above) — starting RAPP Brainstem v${installed_version} as it is${NC}"
     else
         echo -e "  ${GREEN}✓ RAPP Brainstem v${installed_version} installed!${NC}"
     fi

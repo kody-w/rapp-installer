@@ -30,6 +30,10 @@ $PIN_VERSION = ""
 $script:UpdateTarget = ""
 $script:UpdateError = ""
 $script:UpdateFailed = $false
+# UpdateSkipped: the install has commits of its own (or no history in common with
+# main), so it was deliberately left as it is. NewHead: HEAD after the update step.
+$script:UpdateSkipped = $false
+$script:NewHead = ""
 $argList = @($args)
 for ($i = 0; $i -lt $argList.Count; $i++) {
     if ($argList[$i] -eq "--version" -and ($i + 1) -lt $argList.Count) {
@@ -81,6 +85,80 @@ function Get-GitValue {
     }
 }
 
+# Run git in the install's checkout. Returns @{ Ok = exit code was 0; Lines = its
+# stdout and stderr as text } so a failure can be reported with git's own reason.
+function Invoke-Git {
+    param([string[]]$GitArgs)
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $lines = @()
+    $code = 1
+    try {
+        $lines = @(& git -C "$BRAINSTEM_HOME\src" @GitArgs 2>&1 | ForEach-Object { "$_" })
+        $code = $LASTEXITCODE
+    } catch {
+        $lines = @("$($_.Exception.Message)")
+        $code = 1
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    return @{ Ok = ($code -eq 0); Lines = $lines }
+}
+
+# Run git in the install's checkout and return @{ Ok; Text = its stdout, untrimmed }.
+function Invoke-GitOut {
+    param([string[]]$GitArgs)
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $out = @()
+    $code = 1
+    try {
+        $out = @(& git -C "$BRAINSTEM_HOME\src" @GitArgs 2>$null | ForEach-Object { "$_" })
+        $code = $LASTEXITCODE
+    } catch {
+        $out = @()
+        $code = 1
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    return @{ Ok = ($code -eq 0); Text = ($out -join "`n") }
+}
+
+# A VERSION file's number, trimmed ("?" when the file is missing or empty).
+function Read-VersionFile {
+    param([string]$Path)
+    $v = ""
+    if (Test-Path $Path) {
+        try { $v = ([string](Get-Content $Path -Raw -ErrorAction Stop)).Trim() } catch { $v = "" }
+    }
+    if (-not $v) { $v = "?" }
+    return $v
+}
+
+# How the install's HEAD stands against the fetched origin/main:
+#   same      - the same commit
+#   behind    - HEAD is a strict ancestor of origin/main: a pure fast-forward
+#   own       - HEAD has commits that are not on main (ahead, or diverged)
+#   unrelated - no history in common (or no HEAD at all)
+function Get-UpdateRelation {
+    param([string]$Head, [string]$Target)
+    if ((-not $Head) -or (-not $Target)) { return "unrelated" }
+    if ($Head -eq $Target) { return "same" }
+    if ((Invoke-Git @("merge-base", "--is-ancestor", $Head, $Target)).Ok) { return "behind" }
+    if ((Invoke-Git @("merge-base", $Head, $Target)).Ok) { return "own" }
+    return "unrelated"
+}
+
+# The one line for an install that is not updated because it is not behind main.
+function Write-NotUpdated {
+    param([string]$Relation, [string]$Version, [string]$Sha)
+    if ($Relation -eq "own") {
+        Write-Host "  [i] Your install has its own commits that aren't on main, so it wasn't updated (v$Version, $(Get-ShortSha $Sha)). Starting it as it is." -ForegroundColor Cyan
+    } else {
+        Write-Host "  [i] Your install shares no history with main, so it wasn't updated (v$Version, $(Get-ShortSha $Sha)). Starting it as it is." -ForegroundColor Cyan
+    }
+}
+
 # Fetch this installer's main into refs/remotes/origin/main: the one commit an
 # unpinned install should run. Points origin at $REPO_URL first (as launch used to
 # on every run). Never touches HEAD, the working tree or the user's files.
@@ -121,15 +199,13 @@ function Get-OriginMain {
 }
 
 # Decide whether an unpinned git install needs updating: by COMMIT, never by version
-# number (a number can be reused, and main can move without a bump).
+# number (a number can be reused, and main can move without a bump). Only an install
+# strictly behind origin/main is updated; one with its own commits is left exactly
+# as it is.
 # Returns $true to run the update step, $false to launch the current install as it is.
 function Check-ForUpgrade {
     $versionFile = "$BRAINSTEM_HOME\src\rapp_brainstem\VERSION"
-
-    # No VERSION file: the checkout is broken; let the update step repair it.
-    if (-not (Test-Path $versionFile)) { return $true }
-
-    $localVersion = (Get-Content $versionFile -Raw).Trim()
+    $localVersion = Read-VersionFile $versionFile
     $localSha = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
 
     if (-not (Get-OriginMain)) {
@@ -146,15 +222,26 @@ function Check-ForUpgrade {
     Write-Host "  Local:  v$localVersion ($(Get-ShortSha $localSha))" -ForegroundColor Cyan
     Write-Host "  Remote: v$remoteVersion ($(Get-ShortSha $script:UpdateTarget), origin/main)" -ForegroundColor Cyan
 
-    if ($localSha -and ($localSha -eq $script:UpdateTarget)) {
-        Write-Host ""
-        Write-Host "  [OK] Already up to date (v$localVersion, $(Get-ShortSha $localSha))" -ForegroundColor Green
-        Write-Host ""
-        return $false
+    $relation = Get-UpdateRelation $localSha $script:UpdateTarget
+    if ($relation -eq "same") {
+        if (Test-Path $versionFile) {
+            Write-Host ""
+            Write-Host "  [OK] Already up to date (v$localVersion, $(Get-ShortSha $localSha))" -ForegroundColor Green
+            Write-Host ""
+            return $false
+        }
+        # Same commit but VERSION is gone: the update step restores it.
+        Write-Host "  [!] rapp_brainstem/VERSION is missing - restoring it from $(Get-ShortSha $localSha)" -ForegroundColor Yellow
+        return $true
     }
-
-    Write-Host "  [..] Update available: v$localVersion ($(Get-ShortSha $localSha)) -> v$remoteVersion ($(Get-ShortSha $script:UpdateTarget))" -ForegroundColor Yellow
-    return $true
+    if ($relation -eq "behind") {
+        Write-Host "  [..] Update available: v$localVersion ($(Get-ShortSha $localSha)) -> v$remoteVersion ($(Get-ShortSha $script:UpdateTarget))" -ForegroundColor Yellow
+        return $true
+    }
+    Write-Host ""
+    Write-NotUpdated $relation $localVersion $localSha
+    Write-Host ""
+    return $false
 }
 
 function Install-WithWinget {
@@ -501,6 +588,164 @@ function Resolve-PinnedTag {
     return $null
 }
 
+# Update the checkout from $OldHead to $Target by a pure fast-forward. Never
+# `git pull` (it obeys pull.rebase), never a reset to the target, so no commit of
+# the user's is ever dropped. Tracked edits are stashed only if there are any and
+# given back afterwards. On any failure the tree is put back exactly (HEAD, branch,
+# tracked status, stash) and checked before "Nothing was changed" is printed; if it
+# cannot be put back, that is said instead. Sets $script:NewHead and, on failure,
+# $script:UpdateFailed. Returns $true only when HEAD is now $Target.
+function Update-ToTarget {
+    param([string]$OldHead, [string]$Target, [string]$LocalVer, [bool]$Repaired)
+    $script:NewHead = $OldHead
+    $src = "$BRAINSTEM_HOME\src"
+    $failed = $false
+    $reason = ""
+    $stashed = $false
+    $stashBefore = ""
+    $stashAfter = ""
+    $mainTouched = $false
+    $oldMain = ""
+
+    $oldSymref = Get-GitValue @("symbolic-ref", "-q", "HEAD")
+    $st = Invoke-GitOut @("status", "--porcelain", "--untracked-files=no")
+    if (-not $st.Ok) {
+        $script:UpdateFailed = $true
+        Write-Host "  [X] Update failed: git status failed" -ForegroundColor Red
+        Write-Host "      Nothing was changed - keeping your current install (v$LocalVer, $(Get-ShortSha $OldHead))." -ForegroundColor Red
+        return $false
+    }
+    $beforeStatus = $st.Text
+
+    # 1. Set tracked edits aside, only if there are any.
+    if ($beforeStatus) {
+        $stashBefore = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/stash")
+        $r = Invoke-Git @("stash", "--quiet")
+        if (-not $r.Ok) {
+            $failed = $true
+            $reason = Get-GitErrorReason $r.Lines
+            if (-not $reason) { $reason = "git stash failed" }
+        }
+        $stashAfter = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/stash")
+        if ($stashAfter -and ($stashAfter -ne $stashBefore)) {
+            $stashed = $true
+        } elseif (-not $failed) {
+            $failed = $true
+            $reason = "git stash did not save your edits"
+        }
+    }
+
+    # 2. Fast-forward. On a branch: merge --ff-only. On a detached HEAD (a formerly
+    #    pinned install): land on main, unless a local main has commits of its own,
+    #    which stays untouched while HEAD moves to the target.
+    if (-not $failed) {
+        if ($oldSymref) {
+            $r = Invoke-Git @("merge", "--ff-only", "--quiet", $Target)
+        } else {
+            $oldMain = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/heads/main")
+            $mainIsBehind = $true
+            if ($oldMain) { $mainIsBehind = (Invoke-Git @("merge-base", "--is-ancestor", $oldMain, $Target)).Ok }
+            if ($mainIsBehind) {
+                $mainTouched = $true
+                $r = Invoke-Git @("checkout", "-q", "-B", "main", $Target)
+            } else {
+                $r = Invoke-Git @("checkout", "-q", "--detach", $Target)
+            }
+        }
+        if (-not $r.Ok) {
+            $failed = $true
+            $reason = Get-GitErrorReason $r.Lines
+            if (-not $reason) { $reason = "git could not fast-forward the checkout" }
+        }
+    }
+
+    $script:NewHead = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
+    if ((-not $failed) -and ($script:NewHead -ne $Target)) {
+        $failed = $true
+        $reason = "HEAD is $(Get-ShortSha $script:NewHead) but origin/main is $(Get-ShortSha $Target)"
+    }
+
+    if (-not $failed) {
+        Write-Host "  [OK] Framework updated" -ForegroundColor Green
+        # 3. Give the tracked edits back.
+        if ($stashed) {
+            $r = Invoke-Git @("stash", "pop", "--quiet")
+            if (-not $r.Ok) {
+                # The stash entry is kept when a pop fails. Put the tree back to the
+                # updated commit so it runs, and say where the edits are.
+                $cleaned = $false
+                $stashNow = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/stash")
+                if ($stashNow -eq $stashAfter) {
+                    $cleaned = (Invoke-Git @("reset", "--quiet", "--hard", "HEAD")).Ok
+                }
+                if ($cleaned) {
+                    Write-Host "  [!] Your edits to tracked files clash with this update, so they were not re-applied." -ForegroundColor Yellow
+                    Write-Host "      They are saved in git stash (in $src run: git stash list); your soul, .env and custom agents are restored below." -ForegroundColor Yellow
+                } else {
+                    Write-Host "  [!] Re-applying your edits to tracked files failed part-way." -ForegroundColor Yellow
+                    Write-Host "      Check them in $src with: git status, and git stash list" -ForegroundColor Yellow
+                }
+            }
+        }
+        return $true
+    }
+
+    # 4. Failure: put everything back exactly as it was.
+    $script:UpdateFailed = $true
+    Write-Host "  [X] Update failed: $reason" -ForegroundColor Red
+    $restored = $true
+    if (-not $oldSymref) {
+        if (-not (Invoke-Git @("update-ref", "--no-deref", "HEAD", $OldHead)).Ok) { $restored = $false }
+        if ($mainTouched) {
+            if ($oldMain) {
+                if (-not (Invoke-Git @("update-ref", "refs/heads/main", $oldMain)).Ok) { $restored = $false }
+            } elseif (Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/heads/main")) {
+                if (-not (Invoke-Git @("update-ref", "-d", "refs/heads/main")).Ok) { $restored = $false }
+            }
+        }
+    }
+    # A hard reset is safe only while the tracked edits are in the stash (or there
+    # were none). If the stash itself saved nothing, git never touched the tree.
+    if ($stashed -or (-not $beforeStatus)) {
+        if (-not (Invoke-Git @("reset", "--quiet", "--hard", $OldHead)).Ok) { $restored = $false }
+    }
+    if ($restored -and $stashed) {
+        if (-not (Invoke-Git @("stash", "pop", "--index", "--quiet")).Ok) { $restored = $false }
+    }
+
+    # Check it, rather than assume it.
+    $nowHead = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
+    $nowSymref = Get-GitValue @("symbolic-ref", "-q", "HEAD")
+    $nowSt = Invoke-GitOut @("status", "--porcelain", "--untracked-files=no")
+    $nowStash = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/stash")
+    if ($nowHead -ne $OldHead) { $restored = $false }
+    if ($nowSymref -ne $oldSymref) { $restored = $false }
+    if ((-not $nowSt.Ok) -or ($nowSt.Text -cne $beforeStatus)) { $restored = $false }
+    if ($stashed -and ($nowStash -ne $stashBefore)) { $restored = $false }
+    if ($mainTouched) {
+        $nowMain = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/heads/main")
+        if ($nowMain -ne $oldMain) { $restored = $false }
+    }
+    $script:NewHead = $nowHead
+
+    if ($restored) {
+        if ($Repaired) {
+            Write-Host "      Nothing else was changed - keeping your current install (v$LocalVer, $(Get-ShortSha $OldHead))." -ForegroundColor Red
+        } else {
+            Write-Host "      Nothing was changed - keeping your current install (v$LocalVer, $(Get-ShortSha $OldHead))." -ForegroundColor Red
+        }
+    } else {
+        $where = $nowSymref -replace '^refs/heads/', ''
+        if (-not $where) { $where = "detached" }
+        Write-Host "      It could not be put back exactly as it was: $src is at $(Get-ShortSha $nowHead) ($where), and its files may be a mix of the two versions." -ForegroundColor Red
+        if ($stashed -and ($nowStash -eq $stashAfter)) {
+            Write-Host "      Your edits to tracked files are saved in git stash (in $src run: git stash list)." -ForegroundColor Red
+        }
+        Write-Host "      See it with: git status (in $src)" -ForegroundColor Red
+    }
+    return $false
+}
+
 function Install-Brainstem {
     Write-Host ""
     Write-Host "Installing RAPP Brainstem..."
@@ -511,9 +756,9 @@ function Install-Brainstem {
 
     if (Test-Path "$BRAINSTEM_HOME\src\.git") {
         # Smart update — preserve soul, agents, config
-        $LocalVer = "0.0.0"
         $VerFile = "$BRAINSTEM_HOME\src\rapp_brainstem\VERSION"
-        if (Test-Path $VerFile) { $LocalVer = (Get-Content $VerFile -Raw).Trim() }
+        $LocalVer = Read-VersionFile $VerFile
+        if ($LocalVer -eq "?") { $LocalVer = "0.0.0" }
         $needsUpdate = $false
         # Unpinned installs are decided by COMMIT: HEAD against origin/main.
         $OldHead = ""
@@ -527,6 +772,7 @@ function Install-Brainstem {
                 $needsUpdate = $true
             }
         } else {
+            $LocalVer = Read-VersionFile $VerFile
             $OldHead = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
             # Check-ForUpgrade normally fetched already; fetch here if it did not.
             $haveTarget = $true
@@ -540,10 +786,16 @@ function Install-Brainstem {
                 if (-not $RemoteVer) { $RemoteVer = "?" }
                 Write-Host "  Local:  v$LocalVer ($(Get-ShortSha $OldHead))"
                 Write-Host "  Remote: v$RemoteVer ($(Get-ShortSha $script:UpdateTarget), origin/main)"
-                if ($OldHead -and ($OldHead -eq $script:UpdateTarget) -and (Test-Path $VerFile)) {
+                # Only an install strictly behind origin/main is updated (or, on the
+                # same commit, repaired when its VERSION file is missing).
+                $relation = Get-UpdateRelation $OldHead $script:UpdateTarget
+                if (($relation -eq "same") -and (Test-Path $VerFile)) {
                     Write-Host "  [OK] Already up to date (v$LocalVer, $(Get-ShortSha $OldHead))" -ForegroundColor Green
-                } else {
+                } elseif (($relation -eq "same") -or ($relation -eq "behind")) {
                     $needsUpdate = $true
+                } else {
+                    Write-NotUpdated $relation $LocalVer $OldHead
+                    $script:UpdateSkipped = $true
                 }
             }
         }
@@ -562,10 +814,10 @@ function Install-Brainstem {
             if (Test-Path $AgentsDir) { Copy-Item "$AgentsDir\*.py" "$Backup\" -ErrorAction SilentlyContinue }
             Write-Host "  [OK] Backed up soul, agents, config" -ForegroundColor Green
 
-            # Pull latest from THIS installer's repo. A prior install may have cloned from a
-            # different origin (fork/mirror); repoint origin and hard-reset to it so the upgrade
-            # is reliable even across unrelated histories. User files (soul, agents, .env) were
-            # backed up above and are restored below; tokens and .brainstem_data are gitignored.
+            # Move to the target: the pinned tag, or (unpinned) THIS installer's main by a
+            # pure fast-forward (Update-ToTarget). Origin is pointed at $REPO_URL, as
+            # Get-OriginMain does. User files (soul, agents, .env) were backed up above
+            # and are restored below; tokens and .brainstem_data are gitignored.
             Push-Location "$BRAINSTEM_HOME\src"
             $prevEAP = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
@@ -586,24 +838,33 @@ function Install-Brainstem {
                     git tag -l 'brainstem-v*' 'v*' 2>&1 | Sort-Object | ForEach-Object { Write-Host "    $_" }
                 }
             } else {
-                # The same method as always (fetch main, hard-reset to it), then VERIFY:
-                # the update only counts if HEAD is now the commit that was fetched.
-                $updateLines = @(git fetch --quiet origin main 2>&1 | ForEach-Object { "$_" })
-                $pullOk = ($LASTEXITCODE -eq 0)
-                if ($pullOk) {
-                    $updateLines = @(git reset --hard --quiet FETCH_HEAD 2>&1 | ForEach-Object { "$_" })
-                    $pullOk = ($LASTEXITCODE -eq 0)
+                # A missing VERSION file is restored from the current commit first,
+                # so the stash never carries its deletion. (No "--" before the path:
+                # git resolves it in HEAD, and PowerShell need not pass a bare "--".)
+                $versionRepaired = $false
+                if (-not (Test-Path $VerFile)) {
+                    $restoredVersion = $false
+                    if ((Invoke-Git @("cat-file", "-e", "HEAD:rapp_brainstem/VERSION")).Ok) {
+                        if ((Invoke-Git @("checkout", "--quiet", "HEAD", "rapp_brainstem/VERSION")).Ok) {
+                            $restoredVersion = (Test-Path $VerFile)
+                        }
+                    }
+                    if ($restoredVersion) {
+                        $versionRepaired = $true
+                        $LocalVer = Read-VersionFile $VerFile
+                        Write-Host "  [OK] Restored the missing rapp_brainstem/VERSION from $(Get-ShortSha $OldHead) (v$LocalVer)" -ForegroundColor Green
+                    } elseif ($OldHead -eq $script:UpdateTarget) {
+                        $script:UpdateFailed = $true
+                        Write-Host "  [X] Update failed: could not restore the missing rapp_brainstem/VERSION from $(Get-ShortSha $OldHead)" -ForegroundColor Red
+                    } else {
+                        Write-Host "  [!] Could not restore the missing rapp_brainstem/VERSION from $(Get-ShortSha $OldHead); updating anyway" -ForegroundColor Yellow
+                    }
                 }
-                $NewHead = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
-                $FetchedSha = Get-GitValue @("rev-parse", "--verify", "--quiet", "FETCH_HEAD")
-                if ($pullOk -and (-not $NewHead -or ($NewHead -ne $FetchedSha))) {
-                    $pullOk = $false
-                    $updateLines = @("HEAD is $(Get-ShortSha $NewHead) but origin/main is $(Get-ShortSha $FetchedSha)")
-                }
-                if (-not $pullOk) {
-                    $script:UpdateFailed = $true
-                    $UpdateReason = Get-GitErrorReason $updateLines
-                    if (-not $UpdateReason) { $UpdateReason = "git could not update the checkout" }
+                if ($OldHead -eq $script:UpdateTarget) {
+                    $script:NewHead = $OldHead
+                    $pullOk = $versionRepaired
+                } else {
+                    $pullOk = Update-ToTarget -OldHead $OldHead -Target $script:UpdateTarget -LocalVer $LocalVer -Repaired $versionRepaired
                 }
             }
             $ErrorActionPreference = $prevEAP
@@ -611,21 +872,13 @@ function Install-Brainstem {
             if ($PIN_VERSION -and -not $TagRef) {
                 throw "pinned version $PIN_VERSION not found"
             }
+            # Unpinned: Update-ToTarget has already reported what happened.
             if ($pullOk) {
                 if ($PIN_VERSION) {
                     Write-Host "  [OK] Checked out $TagRef" -ForegroundColor Green
-                } else {
-                    Write-Host "  [OK] Framework updated" -ForegroundColor Green
                 }
             } elseif ($PIN_VERSION) {
                 Write-Host "  [!] Update download failed — keeping existing files (v$LocalVer)" -ForegroundColor Yellow
-            } else {
-                Write-Host "  [X] Update failed: $UpdateReason" -ForegroundColor Red
-                if ($NewHead -and ($NewHead -eq $OldHead)) {
-                    Write-Host "      Nothing was changed - keeping your current install (v$LocalVer, $(Get-ShortSha $OldHead))." -ForegroundColor Red
-                } else {
-                    Write-Host "      The checkout is at $(Get-ShortSha $NewHead), not origin/main." -ForegroundColor Red
-                }
             }
 
             # Restore user files.
@@ -672,10 +925,15 @@ function Install-Brainstem {
             Remove-Item -Recurse -Force $Backup -ErrorAction SilentlyContinue
             # Report the version actually on disk after the pull, not the remote string —
             # if the pull failed the banner must not claim a successful upgrade.
-            $NewVer = $LocalVer
-            if (Test-Path $VerFile) { $NewVer = (Get-Content $VerFile -Raw).Trim() }
+            $NewVer = Read-VersionFile $VerFile
             if ($pullOk -and -not $PIN_VERSION) {
-                Write-Host "  [OK] Upgrade complete: v$LocalVer ($(Get-ShortSha $OldHead)) -> v$NewVer ($(Get-ShortSha $NewHead))" -ForegroundColor Green
+                if ($script:NewHead -ne $script:UpdateTarget) {
+                    # Never claim an update that did not land.
+                } elseif ($script:NewHead -eq $OldHead) {
+                    Write-Host "  [OK] Install repaired: v$NewVer ($(Get-ShortSha $script:NewHead))" -ForegroundColor Green
+                } else {
+                    Write-Host "  [OK] Upgrade complete: v$LocalVer ($(Get-ShortSha $OldHead)) -> v$NewVer ($(Get-ShortSha $script:NewHead))" -ForegroundColor Green
+                }
             } elseif ($pullOk -and $NewVer -ne $LocalVer) {
                 Write-Host "  [OK] Upgrade complete: v$LocalVer -> v$NewVer" -ForegroundColor Green
             } elseif ($pullOk) {
@@ -1111,14 +1369,14 @@ function Main {
     Create-Env
     Setup-Dependencies
 
-    $installedVersion = ""
-    $vf = "$BRAINSTEM_HOME\src\rapp_brainstem\VERSION"
-    if (Test-Path $vf) { $installedVersion = (Get-Content $vf -Raw).Trim() }
+    $installedVersion = Read-VersionFile "$BRAINSTEM_HOME\src\rapp_brainstem\VERSION"
 
     Write-Host ""
     Write-Host "===================================================" -ForegroundColor Cyan
     if ($script:UpdateFailed) {
         Write-Host "  [X] Update failed (see above) - starting RAPP Brainstem v$installedVersion as it is on disk" -ForegroundColor Red
+    } elseif ($script:UpdateSkipped) {
+        Write-Host "  [i] Not updated (see above) - starting RAPP Brainstem v$installedVersion as it is" -ForegroundColor Cyan
     } else {
         Write-Host "  [OK] RAPP Brainstem v$installedVersion installed!" -ForegroundColor Green
     }
