@@ -66,13 +66,17 @@ untagged (0.6.17–0.6.19), and installers that compared numbers could not tell.
    for a detached (formerly pinned) HEAD; if that local `main` has commits of its
    own, only HEAD moves. Never `git pull` (it obeys `pull.rebase`), never a reset
    onto the target, so no commit of the user's is ever dropped. Edits to tracked
-   files are stashed only if there are any and popped back; if they clash with the
-   update, the installer says so and that they are in `git stash`. A file of the
+   files are stashed only if there are any and popped back; if any of them clashes
+   with the update, none is re-applied (the tree is the release's), and the
+   installer says so and that all of them are in `git stash`. A file of the
    user's own (untracked or ignored) at a path the target adds — say an agent with
    the name of one the release now ships — is moved aside before the fast-forward
    and put back over the shipped copy afterwards, and the installer names it (the
    release's copy stays in git). So an update keeps the user's changes to shipped
-   files, including a shipped agent they replaced or deleted.
+   files, including a shipped agent they replaced or deleted, unless one of them
+   clashes; then every one of them is left in `git stash` and the release's copies
+   are used. Paths git tracks (ignoring case on a case-insensitive filesystem, so a
+   case-only rename stays git's) are never set aside.
    An update only reports success when HEAD then equals `origin/main`. A failed
    fetch or update is printed in red with git's reason and is never reported as
    success. When a step fails, the installer puts the checkout back (HEAD, branch,
