@@ -51,8 +51,12 @@ echo ""
 
 # ── local preflight regression (no real install or server) ─────────────────────
 
+# Each sub-test below is skipped, with a message, when its file is absent: a
+# downstream copy (tools/aibast.manifest) syncs this file but not every test.
 echo "--- local preflight (offline) ---"
-if bash "$REPO_ROOT/tests/test_preflight_local.sh"; then
+if [ ! -f "$REPO_ROOT/tests/test_preflight_local.sh" ]; then
+    echo "  - skipped: tests/test_preflight_local.sh is not in this repo"
+elif bash "$REPO_ROOT/tests/test_preflight_local.sh"; then
     pass "local preflight rejects stale servers and limits cleanup to its own wrapper"
 else
     fail "local preflight regression failed"
@@ -63,7 +67,9 @@ echo ""
 # ── update decision: by commit, truthful on failure (real git, offline) ───────
 
 echo "--- update decision (real git, offline) ---"
-if bash "$REPO_ROOT/tests/test_update_decision.sh"; then
+if [ ! -f "$REPO_ROOT/tests/test_update_decision.sh" ]; then
+    echo "  - skipped: tests/test_update_decision.sh is not in this repo"
+elif bash "$REPO_ROOT/tests/test_update_decision.sh"; then
     pass "updates are decided by commit and never claim success they did not get"
 else
     fail "update decision regression failed"
@@ -73,8 +79,12 @@ echo ""
 
 # ── VERSION only goes up and is never reused ──────────────────────────────────
 
+# Upstream only: it reads this repo's own release tags. tools/aibast.manifest does
+# not sync it, so a downstream copy (with other tags) skips it here.
 echo "--- VERSION only goes up ---"
-if bash "$REPO_ROOT/tests/test_version_monotonic.sh"; then
+if [ ! -f "$REPO_ROOT/tests/test_version_monotonic.sh" ]; then
+    echo "  - skipped: tests/test_version_monotonic.sh is not in this repo"
+elif bash "$REPO_ROOT/tests/test_version_monotonic.sh"; then
     pass "VERSION is above every released and burned number"
 else
     fail "VERSION goes down or reuses a released number"
