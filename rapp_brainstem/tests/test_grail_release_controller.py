@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -108,7 +109,7 @@ def test_a_tree_that_changes_while_a_ring_runs_voids_the_ring(repo, monkeypatch)
 def test_review_needs_a_report_naming_this_commit_with_a_ready_verdict(repo, tmp_path):
     a = agent()
     sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    for r in ["candidate", "local", "ring0", "ring2", "cards"]:            # pretend the earlier rings passed
+    for r in g.RINGS[:g.RINGS.index("review")]:                           # pretend the earlier rings passed
         a._append(ev(repo), {"sha": sha, "ring": r, "green": True, "detail": "ok", "at": "t"})
     rep = tmp_path / "report.md"
     rep.write_text("Review of 0000000\nVerdict: ready\n")
@@ -152,3 +153,181 @@ def test_ci_reads_the_checks_even_when_gh_prints_hints_after_them(repo, monkeypa
     monkeypatch.setattr(g, "_run", lambda cmd, cwd, **k: (0, answer.replace("SUCCESS", "FAILURE", 1) + hint))
     ok, detail = a._ci(str(repo), pr="57", sha=sha)
     assert not ok and "static" in detail
+
+
+# ── field: real machines, on synthetic installs in a fake HOME (never the real ~/.brainstem) ─────────────
+
+RAPP = "https://github.com/kody-w/rapp-installer.git"
+
+STUB = r"""#!/bin/bash
+# A stand-in for install.sh: updates the copy (or lies about it), then serves /health on $PORT.
+cd "$HOME/.brainstem/src" || exit 9
+case "$STUB_MODE" in
+  honest)
+    if err=$(git merge --ff-only -q origin/main 2>&1); then
+      echo "  ✓ Upgrade complete: v$(cat rapp_brainstem/VERSION) ($(git rev-parse --short=7 HEAD))"
+    else
+      echo "  ✗ Update failed: $err"
+      echo "    Nothing was changed — keeping your current install (v$(cat rapp_brainstem/VERSION), $(git rev-parse --short=7 HEAD))."
+    fi ;;
+  lie-nothing)
+    git merge --ff-only -q origin/main
+    echo "    Nothing was changed — keeping your current install." ;;
+  lie-version)
+    echo "  ✓ Upgrade complete: v9.9.9 ($(git rev-parse --short=7 origin/main))" ;;
+  lie-mix)
+    echo "  ✗ Update failed: error: simulated"
+    echo "    It could not be put back exactly as it was: ~/.brainstem/src is at x (main), and its files may be a mix of the two versions." ;;
+esac
+exec "__PY__" - "$PORT" <<'PY'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+"""
+
+
+@pytest.fixture
+def stub(tmp_path):
+    p = tmp_path / "stub_install.sh"
+    p.write_text(STUB.replace("__PY__", sys.executable))
+    return str(p)
+
+
+def make_install(base, name, origin=RAPP):
+    """A real-looking install at <base>/<name>: on 0.6.20, with origin/main one commit ahead on 0.6.21."""
+    root = base / name
+    src = root / "src"
+    (src / "rapp_brainstem").mkdir(parents=True)
+    sh(base, "git", "init", "-q", "-b", "main", str(src))
+    sh(src, "git", "config", "user.email", "t@example.invalid")
+    sh(src, "git", "config", "user.name", "t")
+    (src / "rapp_brainstem" / "VERSION").write_text("0.6.20\n")
+    sh(src, "git", "add", "-A")
+    sh(src, "git", "commit", "-q", "-m", "0.6.20")
+    (src / "rapp_brainstem" / "VERSION").write_text("0.6.21\n")
+    sh(src, "git", "commit", "-q", "-am", "0.6.21")
+    sh(src, "git", "update-ref", "refs/remotes/origin/main", "HEAD")
+    sh(src, "git", "reset", "-q", "--hard", "HEAD~1")
+    sh(src, "git", "remote", "add", "origin", origin)
+    return root
+
+
+def head(root):
+    return subprocess.run(["git", "-C", str(root / "src"), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
+def field(a, repo, tmp_path, stub_path, roots, **kw):
+    kw.setdefault("allow_copy", "" if sys.platform == "darwin" else "yes")
+    return a._field(str(repo), installs=" ".join(str(r) for r in roots), installer=stub_path,
+                    scratch=str(tmp_path / "scratch"), field_timeout=60, **kw)
+
+
+def test_field_ring_sits_after_ring2_and_ready_needs_it(repo):
+    assert g.RINGS == ["candidate", "local", "ring0", "ring2", "field", "cards", "review", "ci"]
+    a = agent()
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    for r in g.RINGS:
+        if r != "field":
+            a._append(ev(repo), {"sha": sha, "ring": r, "green": True, "detail": "ok", "at": "t"})
+    assert a.perform(action="ready", repo=str(repo)) == f"Not ready: {sha[:7]} still needs field."
+
+
+def test_field_an_install_following_rapp_installer_behind_takes_the_update_truthfully(repo, tmp_path, stub, monkeypatch):
+    monkeypatch.setenv("STUB_MODE", "honest")
+    inst = make_install(tmp_path, "home1")
+    real_before = head(inst)
+    ok, detail, extra = field(agent(), repo, tmp_path, stub, [inst])
+    assert ok, detail
+    rec = extra["installs"][0]
+    assert rec["origin"] == "kody-w/rapp-installer" and rec["after_version"] == "0.6.21" and rec["refusals"] == []
+    assert rec["after_head"] != rec["before_head"] == real_before
+    assert head(inst) == real_before, "the real install is only ever read"
+    assert not os.listdir(tmp_path / "scratch"), "the copy is removed afterwards"
+
+
+def test_field_an_install_following_another_origin_is_refused_unless_acknowledged(repo, tmp_path, stub, monkeypatch):
+    monkeypatch.setenv("STUB_MODE", "honest")
+    inst = make_install(tmp_path, "home2", origin="https://github.com/microsoft/aibast-agents-library.git")
+    ok, detail, _ = field(agent(), repo, tmp_path, stub, [inst])
+    assert not ok and "does not follow rapp-installer (origin microsoft/aibast-agents-library)" in detail
+    # The owner says so for that path: green, and the acknowledgement is in the evidence.
+    a = agent()
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    for r in g.RINGS[:g.RINGS.index("field")]:
+        a._append(ev(repo), {"sha": sha, "ring": r, "green": True, "detail": "ok", "at": "t"})
+    out = a.perform(action="run", repo=str(repo), ring="field", installs=str(inst), installer=stub,
+                    scratch=str(tmp_path / "scratch"), field_timeout=60, ack_not_following=str(inst),
+                    allow_copy="" if sys.platform == "darwin" else "yes")
+    assert "field for" in out and "GREEN" in out, out
+    last = json.loads(open(ev(repo)).read().splitlines()[-1])
+    assert last["ring"] == "field" and last["green"] is True
+    assert last["installs"][0]["acknowledged"] is True
+    assert any("acknowledged by the owner" in n for n in last["installs"][0]["notes"])
+
+
+def test_field_a_stale_lock_on_the_real_install_is_refused_by_name(repo, tmp_path, stub, monkeypatch):
+    monkeypatch.setenv("STUB_MODE", "honest")
+    inst = make_install(tmp_path, "home3")
+    lock = inst / "src" / ".git" / "index.lock"
+    lock.write_text("")
+    old = time.time() - 43 * 3600
+    os.utime(lock, (old, old))
+    ok, detail, _ = field(agent(), repo, tmp_path, stub, [inst])
+    assert not ok
+    assert "stale .git/index.lock (43h+ old, empty)" in detail and "needs attention" in detail
+    assert "words disagree" not in detail, detail
+    assert lock.exists() and head(inst) != "", "the real install's lock is the owner's: never removed"
+
+
+@pytest.mark.parametrize("mode,says", [
+    ("lie-nothing", 'says "Nothing was changed" but head'),
+    ("lie-version", 'says "Upgrade complete: v9.9.9'),
+    ("lie-mix", '"may be a mix of the two versions" but nothing changed'),
+])
+def test_field_an_installer_that_lies_is_refused(repo, tmp_path, stub, monkeypatch, mode, says):
+    monkeypatch.setenv("STUB_MODE", mode)
+    inst = make_install(tmp_path, "home4")
+    ok, detail, _ = field(agent(), repo, tmp_path, stub, [inst])
+    assert not ok and "the installer's words disagree with what happened" in detail and says in detail, detail
+
+
+def test_field_safety_refusals(repo, tmp_path, stub, monkeypatch):
+    inst = make_install(tmp_path, "home5")
+    a = agent()
+    ok, detail, *_ = a._field(str(repo), installs=str(inst), installer=stub, port="7071")
+    assert not ok and "never runs on 7071" in detail
+    outside = os.path.join(os.path.expanduser("~"), "grail-field-never-created")
+    ok, detail, *_ = a._field(str(repo), installs=str(inst), installer=stub, scratch=outside)
+    assert not ok and "not under the temp dir" in detail and not os.path.exists(outside)
+    monkeypatch.setattr(g.sys, "platform", "linux")
+    ok, detail, _ = a._field(str(repo), installs=str(inst), installer=stub, scratch=str(tmp_path / "scratch"))
+    assert not ok and "no copy-on-write copy" in detail and "allow_copy=yes" in detail
+    assert head(inst) and not (inst.parent / "scratch" / "x").exists()
+
+
+def test_served_is_refused_until_pages_serves_the_tagged_install_sh(repo, tmp_path, monkeypatch):
+    (repo / "install.sh").write_text("#!/bin/bash\necho tagged\n")
+    sh(repo, "git", "add", "install.sh")
+    sh(repo, "git", "commit", "-q", "-m", "installer")
+    sh(repo, "git", "tag", "brainstem-v0.6.20")
+    a = agent()
+    monkeypatch.setattr(a, "_fetch_url", lambda url: b"#!/bin/bash\necho old\n")
+    out = a.perform(action="served", repo=str(repo), tag="brainstem-v0.6.20")
+    assert out.startswith("Refused: Pages serves install.sh sha256") and "not deployed yet" in out
+    seen = {}
+    def fake_field(repo_, **kw):
+        seen.update(kw, bytes=open(kw["installer"], "rb").read())
+        return True, "field ok", {"installs": []}
+    monkeypatch.setattr(a, "_fetch_url", lambda url: (seen.setdefault("url", url), b"#!/bin/bash\necho tagged\n")[1])
+    monkeypatch.setattr(a, "_field", fake_field)
+    out = a.perform(action="served", repo=str(repo), tag="brainstem-v0.6.20", scratch=str(tmp_path / "scratch"))
+    assert "GREEN" in out, out
+    assert seen["bytes"] == b"#!/bin/bash\necho tagged\n" and seen["expect_version"] == "0.6.20"
+    assert "?nocache=" in seen["url"]
+    last = json.loads(open(ev(repo)).read().splitlines()[-1])
+    assert last["ring"] == "served" and last["green"] is True and last["tag"] == "brainstem-v0.6.20"
