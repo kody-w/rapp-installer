@@ -741,3 +741,29 @@ def test_ejecting_a_card_never_takes_an_agent_another_card_put_in(client, drive,
     cards = client.get("/drive").get_json()["cards"]
     assert sorted(c["filename"] for c in cards) == ["alpha_agent.py", "beta_agent.py"]
     assert client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()["removed"] == ["alpha_agent.py", "beta_agent.py"]
+
+
+# ── Found by the thirteenth review: a card that went in over two insertions is still one card ──
+
+def test_a_card_reinserted_after_an_edit_ejects_whole(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    alpha = AGENT.replace(b"HelloCard", b"Alpha")
+    beta = AGENT.replace(b"HelloCard", b"Beta")
+    card = _two_agent_card(alpha, beta)
+    post(client, "/agents/import", card)
+    (drive / "alpha_agent.py").write_bytes(alpha.replace(b"hello from a card", b"edited"))
+    post(client, "/agents/import", card, accept=ACCEPT)                 # repair: alpha back, beta already here
+    r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
+    assert sorted(r["removed"]) == ["alpha_agent.py", "beta_agent.py"]
+    assert client.get("/drive").get_json()["cards"] == []
+
+
+def test_an_update_card_that_changes_one_agent_still_ejects_whole(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    alpha = AGENT.replace(b"HelloCard", b"Alpha")
+    beta = AGENT.replace(b"HelloCard", b"Beta")
+    post(client, "/agents/import", _two_agent_card(alpha, beta))
+    post(client, "/agents/import", _two_agent_card(alpha.replace(b"hello from a card", b"v2"), beta), accept=ACCEPT)
+    r = client.post("/drive/eject", json={"filename": "beta_agent.py"}).get_json()
+    assert sorted(r["removed"]) == ["alpha_agent.py", "beta_agent.py"]
+    assert not {"Alpha", "Beta"} & set(bs.load_agents())

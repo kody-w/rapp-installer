@@ -3516,14 +3516,26 @@ def _insert_card_locked(c):
     insertion = uuid.uuid4().hex                    # every agent this insertion records: ejected together
     with _drive_lock:
         d = _drive_read()
+        carried = {x["filename"] for x in c["agents"]}
+        def joins(fname, sha):
+            # An agent already here, exactly, joins this insertion only when it's this card's own from before:
+            # its record is for these bytes and every file of its earlier insertion is in this card too. An
+            # agent you had (no record) stays yours; one another card put in stays with that card.
+            rec = d.get(fname)
+            if not rec or rec.get("sha256") != sha:
+                return False
+            group = {n for n, x in d.items() if rec.get("insertion") and x.get("insertion") == rec["insertion"]} or {fname}
+            return group <= carried
+        joined = {a["filename"] for a, row in zip(c["agents"], done) if not row["put_in"] and joins(a["filename"], a["sha256"])}
         for a, row in zip(c["agents"], done):
-            if row["put_in"]:                    # only what this insertion put in is this card's to eject
+            if row["put_in"]:                    # what this insertion put in is this card's to eject
                 d[a["filename"]] = {"title": c["title"], "seed": c["seed"], "sha256": a["sha256"], "reviewed": row["reviewed"],
                                     "inserted_at": datetime.now(timezone.utc).isoformat(),
                                     "plays": 0, "agents": row["agents"], "insertion": insertion,
                                     "replaced": row["replaced"]}
-            # an agent that was already here, exactly, keeps the record it had (yours, or the card that put it
-            # in): this card didn't put it in, so ejecting this card never takes it
+            elif a["filename"] in joined:        # this card's own agent from before: one card, ejected together
+                d[a["filename"]] = dict(d[a["filename"]], title=c["title"], seed=c["seed"],
+                                        reviewed=row["reviewed"], insertion=insertion)
         _drive_write(d)
     there = [r["filename"] for r in done if not r["put_in"]]
     message = f"Inserted {c['title']}" + (f" ({len(done)} agents)." if len(done) > 1 else ".")
