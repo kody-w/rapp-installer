@@ -895,3 +895,16 @@ def test_an_eject_that_stops_partway_never_500s_even_if_the_drive_cant_be_writte
     monkeypatch.setattr(bs, "_drive_write", no)
     assert client.post("/drive/eject", json={"filename": NAME}).status_code == 409
     assert (drive / NAME).exists()
+
+
+def test_a_drive_file_that_cant_be_written_never_turns_a_done_delete_or_eject_into_a_500(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    post(client, "/agents/import", card_file())
+    real = bs._drive_write
+    def no(d):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(bs, "_drive_write", no)
+    assert client.post("/drive/eject", json={"filename": NAME}).status_code == 200 and not (drive / NAME).exists()
+    monkeypatch.setattr(bs, "_drive_write", real)
+    assert client.post("/drive/eject", json={"filename": NAME}).status_code == 200      # the stale entry heals
+    assert client.get("/drive").get_json()["cards"] == []

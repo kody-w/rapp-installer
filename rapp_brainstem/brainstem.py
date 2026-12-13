@@ -3456,7 +3456,7 @@ def drive_eject():
                                              + (f"; already out: {', '.join(out)}." if out else ".")}), 409
                 out.append(fname)
             d.pop(fname, None)
-        _drive_write(d)
+        _drive_write_quietly(d)            # the files are right either way; a stale entry heals next eject
     try:
         load_agents()
     except Exception:
@@ -3649,7 +3649,7 @@ def agents_delete(filename):
             with _drive_lock:
                 d = _drive_read()
                 if d.pop(safe_name, None) is not None:
-                    _drive_write(d)
+                    _drive_write_quietly(d)        # deleted and recorded; a stale card entry heals on eject
         # Reload agents so memory drops it
         try:
             load_agents()
