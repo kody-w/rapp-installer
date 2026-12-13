@@ -23,10 +23,55 @@ Every stage runs the **real, unmodified installers** — the same bytes users ru
 against the candidate branch masquerading as `main` (a local bare repo + a
 `git url.insteadOf` rewrite). The sacred one-liners are never edited for testing.
 
+## 0. Version and update rules
+
+These four rules exist because version numbers were reused and releases went
+untagged (0.6.17–0.6.19), and installers that compared numbers could not tell.
+
+1. **Numbers only go up.** `rapp_brainstem/VERSION` must be strictly greater than
+   every number ever released: every version tag (its name and the VERSION in its
+   tree), every VERSION `main` has ever carried, and the burned numbers below. A
+   number is used once, for one set of bytes. Burned numbers (released without a
+   tag, or otherwise taken) — never use them again:
+
+   | Number | Why it is burned |
+   |--------|------------------|
+   | 0.6.17 | reached `main` untagged, then `main` was reverted to 0.6.16 |
+   | 0.6.18 | reached `main` untagged, then `main` was reverted to 0.6.16 |
+   | 0.6.19 | reached `main` untagged, then `main` was reverted to 0.6.16 |
+   | 1.0.0  | the tag `v1.0.0` already exists and marks a 0.6.0 tree |
+
+   `tests/test_version_monotonic.sh` enforces this (it runs inside
+   `tests/test_installer.sh`, locally and in CI). The only allowed equality is the
+   release itself: HEAD is the tagged commit, or HEAD is `origin/main`. So a branch
+   must carry its new number **before it is pushed** — bump VERSION in the
+   branch's first commit (step 1); CI refuses a branch whose VERSION is not above
+   `main`'s. When you burn a number, add it to `BURNED` in that test and to the
+   table above (1.0.0 is held there by `MISNAMED_TAGS` instead: it can never be
+   used, but it need not be exceeded).
+2. **Every release is tagged `vX.Y.Z` on the release merge commit** — the commit on
+   `main` whose VERSION is X.Y.Z (step 6). The same commit also gets
+   `brainstem-vX.Y.Z`, the form the aibast channel (step 9) and existing `--version`
+   pins resolve. Tags are never moved or deleted.
+3. **Updates are decided by commit, not by number.** An unpinned install fetches
+   `origin/main` and compares it with its own HEAD: the same commit means "already up
+   to date", a different commit means update — whatever the VERSION files say.
+   VERSION is only shown in messages. So **anything merged to `main` reaches every
+   user on their next run**, bumped or not; that is why rule 1 is enforced.
+   An update only reports success when HEAD then equals `origin/main`. A failed
+   fetch or update is printed in red with git's reason and is never reported as
+   success; when nothing moved, the existing install starts exactly as before.
+   `--version vX.Y.Z` pins still check out the tag, as before.
+4. **Code changes only in the update step.** Launch never pulls or fetches. The
+   installers change `~/.brainstem/src` in one place (`check_for_upgrade` +
+   `install_brainstem` in `install.sh`; `Check-ForUpgrade` + `Install-Brainstem` in
+   `install.ps1`), and that place verifies what it installed.
+
 ## 1. Branch
 
 ```bash
 git checkout -b fix/whatever origin/main
+echo X.Y.Z > rapp_brainstem/VERSION   # the next unused number (rule 1), first commit
 ```
 
 Never commit to `main`. Never push to `main` except the release merge (step 6).
@@ -38,6 +83,11 @@ cd rapp_brainstem
 ~/.brainstem/venv/bin/python -m pytest tests/ -q
 bash -n ../install.sh && bash ../tests/test_installer.sh
 ```
+
+The installer test suite also runs `test_version_monotonic.sh` (rule 1) and
+`test_update_decision.sh`, which drives the real `install.sh` update step against
+local git repos: same commit (no update), a new commit with the same VERSION
+(updates), a failed fetch or update (red error, install untouched), and pins.
 
 The installer test suite includes `test_preflight_local.sh`, an offline regression:
 installer launch, port binding, HTTP responses, process liveness, and signals are
@@ -127,25 +177,29 @@ For risky changes, before merging:
 ## 6. Release (the only push to main)
 
 ```bash
-VERSION=X.Y.Z   # bump rapp_brainstem/VERSION in a release commit on the branch
-echo "$VERSION" > rapp_brainstem/VERSION
+VERSION=X.Y.Z   # already in rapp_brainstem/VERSION since the branch's first commit (rule 1)
+test "$(cat rapp_brainstem/VERSION)" = "$VERSION"
 cp install.sh docs/install.sh              # GitHub Pages serves docs/ — the advertised
 cp install.ps1 docs/install.ps1            # one-liners pull THESE mirrors, so a release
 cp install.cmd docs/install.cmd            # touching an installer must sync them
 cp install.command docs/install.command
-git commit -am "release: v$VERSION"
+git commit -am "release: v$VERSION"        # skip if the mirrors were already in sync
 git push                                   # CI preflight runs once more on the final bytes
 
 git checkout main && git pull origin main
 git merge --no-ff fix/whatever -m "release: v$VERSION"
-git tag "brainstem-v$VERSION"              # tags are immutable rollback points
-git push origin main --tags
+git tag "v$VERSION"                        # on the merge commit (rule 2)
+git tag "brainstem-v$VERSION"              # same commit; the aibast channel and pins use it
+bash tests/test_version_monotonic.sh       # HEAD is now the tagged release: rule 1 must pass
+git push origin main "v$VERSION" "brainstem-v$VERSION"
 ```
 
 Rules:
-- The release commit bumps `rapp_brainstem/VERSION` — installed machines discover
-  the upgrade by comparing this file.
-- Every release gets a `brainstem-vX.Y.Z` tag. Tags are never moved or deleted.
+- `rapp_brainstem/VERSION` is above every released number (rule 1). Installed
+  machines do NOT use it to decide: they update whenever `origin/main` is a different
+  commit from theirs (rule 3). The number is what users and `/health` see.
+- Every release gets a `vX.Y.Z` tag and a `brainstem-vX.Y.Z` tag, both on the
+  release merge commit (rule 2). Tags are never moved or deleted.
 - Merge only a branch whose **final commit** passed the full preflight.
 - The advertised one-liner (`kody-w.github.io/rapp-installer/install.sh`) is GitHub
   Pages serving `docs/install.sh` — a byte-for-byte mirror of the root installer.
@@ -172,15 +226,22 @@ curl -fsSL https://raw.githubusercontent.com/kody-w/rapp-installer/main/rapp_bra
 
 Two independent levers, use either or both:
 
-**Roll main back (fixes all future installs/upgrades):**
+**Roll main back (fixes all future installs/upgrades):** a rollback is a new
+release. Revert, give it the next unused number (rule 1), tag it (rule 2):
 
 ```bash
-git checkout main
-git revert -m 1 <merge-commit>     # or: git reset --hard brainstem-vPREV && git push --force-with-lease
-git push origin main
+git checkout -b revert/vX.Y.Z origin/main
+git revert -m 1 <merge-commit>
+echo X.Y.Z+1 > rapp_brainstem/VERSION   # never the old number: 0.6.17–0.6.19 were burned that way
+git commit -am "release: vX.Y.Z+1 — revert vX.Y.Z"
+# then steps 2–6 as for any release (preflight, merge, tag vX.Y.Z+1 + brainstem-vX.Y.Z+1)
 ```
 
-Prefer `revert` — history stays honest and no force-push is needed.
+Never rewind `main` (`git reset` + force-push). Installs follow `main` by commit
+(rule 3): a revert moves `main` forward, so every install takes it on its next
+run. `install.sh` updates with `git pull`, which never moves an install backwards:
+an install that already has the newer commit does not follow a rewound `main` — its
+update step reports a red error and keeps the bad code.
 
 **Pin an affected user to a known-good version (fixes one machine now):**
 
