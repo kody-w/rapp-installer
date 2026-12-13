@@ -647,3 +647,47 @@ def test_a_chat_never_sees_half_of_a_card_that_is_put_back(client, drive, monkey
         stop.set()
         t.join()
     assert not any(seen) and not (drive / NAME).exists()
+
+
+# ── Found by the sixth review; each reproduced before it was fixed ──
+
+def _clash_setup(client, drive, monkeypatch, other):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    (drive / NAME).write_bytes(AGENT)                                   # tool HelloCard
+    bs.load_agents()
+    post(client, "/agents/import", card_file(AGENT.replace(b'"HelloCard"', b'"HelloPro"')))
+    drop_py(client, AGENT.replace(b"hello from a card", b"classic"), name=other)
+
+
+@pytest.mark.parametrize("other", ["aa_classic_agent.py", "zz_classic_agent.py"])
+def test_eject_names_the_agent_that_now_holds_the_name_and_runs_nothing(client, drive, monkeypatch, other):
+    _clash_setup(client, drive, monkeypatch, other)
+    r = client.post("/drive/eject", json={"filename": NAME})
+    assert r.status_code == 409 and f"HelloCard is now used by {other}" in r.get_json()["error"]
+    assert b"HelloPro" in (drive / NAME).read_bytes()
+
+
+def test_an_old_duplicate_you_already_had_never_blocks_eject(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    (drive / "alpha_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Notes"))
+    (drive / "beta_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Notes"))   # a duplicate, quarantined
+    (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"old"))
+    bs.load_agents()
+    post(client, "/agents/import", card_file())
+    client.get("/agents")                                                 # the agents panel opens
+    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
+    assert r["restored"] is True and b'"old"' in (drive / NAME).read_bytes()
+
+
+def test_a_card_saved_with_windows_line_endings_is_the_same_card():
+    from pathlib import Path
+    data = (Path(__file__).parent / "fixtures" / "rar_real.card.html").read_bytes()
+    assert bs.read_card_file(data.replace(b"\n", b"\r\n"))["agents"][0]["agent"] == bs.read_card_file(data)["agents"][0]["agent"]
+
+
+def test_a_file_that_never_answered_is_recorded_as_not_working(client, drive):
+    (drive / "alpha_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Notes"))
+    (drive / "beta_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Notes"))   # quarantined: never answered
+    bs.load_agents()
+    drop_py(client, AGENT.replace(b"HelloCard", b"Beta"), name="beta_agent.py")
+    assert [(e["agent"], e["worked"]) for e in history(drive)] == [("beta_agent.py", False)]

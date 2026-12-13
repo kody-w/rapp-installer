@@ -1617,7 +1617,7 @@ def _kept_versions(name, log=None):
     return [(k, dict(e, restored=k in restored)) for k, e in kept]
 
 
-def _keep_past_version(name, octets, worked, replaced_by=None, how="drop"):
+def _keep_past_version(name, octets, worked, replaced_by=None, how="drop", agents=None):
     """Record the replaced bytes of agents/<name> as its next version. Returns k. Numbers come from
     the append-only log, so none is ever used twice while agents/.versions.jsonl is kept."""
     with _agents_write_lock:
@@ -1625,7 +1625,8 @@ def _keep_past_version(name, octets, worked, replaced_by=None, how="drop"):
         kept = _kept_versions(name)
         k = 1 + max([v for v, _ in kept] + [0])
         entry = {"event": "kept", "agent": name, "version": k, "sha256": sha, "worked": bool(worked),
-                 "at": datetime.now(timezone.utc).isoformat(), "replaced_by": replaced_by, "how": how}
+                 "at": datetime.now(timezone.utc).isoformat(), "replaced_by": replaced_by, "how": how,
+                 "agents": sorted(agents or [])}
         card = _drive_read().get(name)
         if isinstance(card, dict) and card.get("sha256") == sha:
             entry["card"] = card              # it came from a card: eject brings that card's entry back
@@ -1951,6 +1952,7 @@ def _auto_install(package):
 
 _AGENT_FILES = {}   # agent name -> the file it was loaded from, as of the last load_agents()
 _LOADED_SHA = {}    # file -> sha256 of the bytes that loaded, so a stale answer is never trusted
+_SEEN_SHA = {}      # file -> sha256 of every file the last load looked at, agents or not
 
 
 def load_agents():
@@ -1966,8 +1968,10 @@ def _load_agents_unlocked():
     pattern = os.path.join(AGENTS_PATH, "*_agent.py")
     files = sorted(glob.glob(pattern))
 
+    seen = {}
     for filepath in files:
         before = _file_sha(filepath)
+        seen[filepath] = before
         loaded = _load_agent_from_file(filepath)
         for name, instance in loaded.items():
             if name in agents:
@@ -1995,6 +1999,8 @@ def _load_agents_unlocked():
     _AGENT_FILES.update(loaded_files)
     _LOADED_SHA.clear()
     _LOADED_SHA.update(loaded_sha)
+    _SEEN_SHA.clear()
+    _SEEN_SHA.update(seen)
     return agents
 
 # ── LLM call ─────────────────────────────────────────────────────────────────
@@ -3180,7 +3186,7 @@ def read_card_file(data):
 
 def _read_card_file(data):
     try:
-        text = data.decode("utf-8")
+        text = data.decode("utf-8").replace("\r\n", "\n")   # saved with Windows line endings: the same card
     except UnicodeDecodeError:
         raise ValueError("That isn't a card file.")
     card_text = _card_element(text, _CARD_OPEN)
@@ -3402,23 +3408,19 @@ def drive_eject():
                 k, restored = back[-1]
                 with open(_past_bytes_path(restored["sha256"]), "rb") as fh:
                     old = fh.read()
-                before_q = {(q["file"], q["reason"]) for q in _quarantine_snapshot()}
-                _atomic_write_bytes(path, old)
                 try:
-                    _load_agents_unlocked()
+                    _load_agents_unlocked()        # who holds which agent name right now
                 except Exception:
                     pass
-                clash = [q for q in _quarantine_snapshot() if (q["file"], q["reason"]) not in before_q
-                         and "duplicate agent name" in str(q["reason"])]
+                here = os.path.normcase(os.path.abspath(path))
+                clash = sorted((n, os.path.basename(f)) for n, f in _AGENT_FILES.items()
+                               if n in (restored.get("agents") or [])
+                               and os.path.normcase(os.path.abspath(f)) != here)
                 if clash:                      # it would knock out an agent you chose since: change nothing
-                    _atomic_write_bytes(path, card_bytes)
-                    try:
-                        _load_agents_unlocked()
-                    except Exception:
-                        pass
                     return jsonify({"error": f"Ejecting {e.get('title') or name} would bring back the version before it, "
-                                             f"but its agent name is now used by {clash[0]['file']}. Delete or rename that "
-                                             "agent first. Nothing was changed."}), 409
+                                             f"but its agent name {clash[0][0]} is now used by {clash[0][1]}. Delete or "
+                                             "rename that agent first. Nothing was changed."}), 409
+                _atomic_write_bytes(path, old)
                 _versions_append({"event": "restored", "agent": name, "version": k,
                                   "at": datetime.now(timezone.utc).isoformat(), "why": "eject",
                                   "card_sha256": sha})
@@ -3590,10 +3592,12 @@ def agents_delete(filename):
             # answering with it (it answers only beside an agent file); the history stays.
             with open(filepath, "rb") as fh:
                 gone = fh.read()
-            worked = any(os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(filepath))
-                         for f in _AGENT_FILES.values()) and _LOADED_SHA.get(filepath) == hashlib.sha256(gone).hexdigest()
+            names = sorted(n for n, f in _AGENT_FILES.items()
+                           if os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(filepath)))
+            if _LOADED_SHA.get(filepath) != hashlib.sha256(gone).hexdigest():
+                names = []
             try:
-                _keep_past_version(safe_name, gone, worked, None, "delete")
+                _keep_past_version(safe_name, gone, bool(names), None, "delete", names)
             except OSError as e:
                 return jsonify({"error": f"Couldn't keep {safe_name} in agents/.past/ ({e}), so it wasn't deleted."}), 409
             os.remove(filepath)
@@ -3663,10 +3667,11 @@ def _install_agent_payload(safe_name, payload, how="drop"):
         # What the old file answers as: from the last load, else by loading it (every chat loads every
         # agent anyway). One that doesn't answer is kept too, in agents/.past/, where it doesn't load.
         here = os.path.normcase(os.path.abspath(filepath))
-        fresh = _LOADED_SHA.get(filepath) == hashlib.sha256(previous_payload).hexdigest()
+        old_sha = hashlib.sha256(previous_payload).hexdigest()
+        fresh = _LOADED_SHA.get(filepath) == old_sha
         previous_worked = sorted(n for n, f in _AGENT_FILES.items()
                                  if fresh and os.path.normcase(os.path.abspath(f)) == here)
-        if not previous_worked:
+        if not previous_worked and _SEEN_SHA.get(filepath) != old_sha:   # written since the last load
             try:
                 previous_worked = sorted(_load_agent_from_file(filepath))
             except Exception:
@@ -3724,7 +3729,7 @@ def _install_agent_payload(safe_name, payload, how="drop"):
     if previous_payload is not None and previous_payload != payload:
         try:
             k = _keep_past_version(safe_name, previous_payload, bool(previous_worked),
-                                   hashlib.sha256(payload).hexdigest(), how)
+                                   hashlib.sha256(payload).hexdigest(), how, previous_worked)
         except OSError as e:               # e.g. a file held open on Windows: never half-replace
             _atomic_write_bytes(filepath, previous_payload)
             load_agents()

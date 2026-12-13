@@ -3684,7 +3684,7 @@
           // a home folder anywhere (Windows, Mac, Linux, WSL; plain or JSON-escaped), except after a web host;
           // a name with spaces is taken up to the next folder separator (at most four words)
           ? s.replace(/(^|[^A-Za-z0-9\/\\]|\?\\{1,2})[A-Za-z]:(\\{1,2}|\/)Users(?:\\{1,2}|\/)(?:[^\\\/\s"`<>|*?:]+(?: [^\\\/\s"`<>|*?:]+){0,3}(?=\\|\/)|[^\\\/\s"'`<>|*?:,;)\]}\u2018\u2019\u201c\u201d]+)/gi, '$1~')
-             .replace(/(^|[^A-Za-z0-9._-])(?:\/mnt\/[a-z])?\/Users\/(?:[^\/\s"`\\<>]+(?: [^\/\s"`\\<>]+){0,3}(?=\/)|[^\/\s"'`\\<>:,;)\]}\u2018\u2019\u201c\u201d]+)/g, '$1~')
+             .replace(/(^|[^A-Za-z0-9._-])(?:\/mnt\/[a-z]\/[Uu]sers|\/Users)\/(?:[^\/\s"`\\<>]+(?: [^\/\s"`\\<>]+){0,3}(?=\/)|[^\/\s"'`\\<>:,;)\]}\u2018\u2019\u201c\u201d]+)/g, '$1~')
              .replace(/(^|[^A-Za-z0-9._-])\/(?:var\/)?home\/[^\/\s"`\\<>:,;)\]}]+(?: [^\/\s"`\\<>]+){0,3}(?=\/)/g, '$1~')
              .replace(/(^|[^A-Za-z0-9._-])\/root(?=\/)/g, '$1~')
           : s;
