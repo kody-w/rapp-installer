@@ -3253,7 +3253,10 @@ def _read_card_file(data):
         raise ValueError(f"{title} carries no agent to insert.")
     if len({a["filename"] for a in agents}) != len(agents):
         raise ValueError("That card file isn't put together the way a card file is.")
-    return {"title": title, "seed": str(card.get("seed") or "")[:40], "agents": agents, "skipped": skipped}
+    name = card.get("name") if isinstance(card.get("name"), str) else ""
+    # which card this is, across its versions: RAR's card name when it has one, else its title
+    ident = ("name:" + name.strip()[:200]) if name.strip() else ("title:" + title)
+    return {"title": title, "seed": str(card.get("seed") or "")[:40], "card_id": ident, "agents": agents, "skipped": skipped}
 
 
 _RAR_REVIEWED_TIERS = ("verified", "official")
@@ -3519,10 +3522,11 @@ def _insert_card_locked(c):
         carried = {x["filename"] for x in c["agents"]}
         def joins(fname, sha):
             # An agent already here, exactly, joins this insertion only when it's this card's own from before:
-            # its record is for these bytes and every file of its earlier insertion is in this card too. An
-            # agent you had (no record) stays yours; one another card put in stays with that card.
+            # its record names this same card, is for these bytes, and every file of its earlier insertion is
+            # in this card too. An agent you had (no record) stays yours; one another card put in, even one this
+            # card also carries, stays with that card.
             rec = d.get(fname)
-            if not rec or rec.get("sha256") != sha:
+            if not rec or rec.get("sha256") != sha or not c.get("card_id") or rec.get("card_id") != c["card_id"]:
                 return False
             group = {n for n, x in d.items() if rec.get("insertion") and x.get("insertion") == rec["insertion"]} or {fname}
             return group <= carried
@@ -3531,7 +3535,7 @@ def _insert_card_locked(c):
             if row["put_in"]:                    # what this insertion put in is this card's to eject
                 d[a["filename"]] = {"title": c["title"], "seed": c["seed"], "sha256": a["sha256"], "reviewed": row["reviewed"],
                                     "inserted_at": datetime.now(timezone.utc).isoformat(),
-                                    "plays": 0, "agents": row["agents"], "insertion": insertion,
+                                    "plays": 0, "agents": row["agents"], "insertion": insertion, "card_id": c.get("card_id"),
                                     "replaced": row["replaced"]}
             elif a["filename"] in joined:        # this card's own agent from before: one card, ejected together
                 d[a["filename"]] = dict(d[a["filename"]], title=c["title"], seed=c["seed"],

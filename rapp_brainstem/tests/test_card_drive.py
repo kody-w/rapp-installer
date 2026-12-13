@@ -767,3 +767,30 @@ def test_an_update_card_that_changes_one_agent_still_ejects_whole(client, drive,
     r = client.post("/drive/eject", json={"filename": "beta_agent.py"}).get_json()
     assert sorted(r["removed"]) == ["alpha_agent.py", "beta_agent.py"]
     assert not {"Alpha", "Beta"} & set(bs.load_agents())
+
+
+# ── Found by the fourteenth review: carrying another card's files never makes them yours ──
+
+def _card_of(title, rows):
+    card = {"title": title, "seed": "7", "files": {"agents/" + n: hashlib.sha256(b).hexdigest() for n, b in rows}}
+    manifest = {"parts": [{"kind": "agent", "files": [{"path": n}]} for n, _ in rows]}
+    return ('<section id="rar-card-text">' + "".join(shown("agents/" + n, b, False) for n, b in rows) + "</section>"
+            + '<script type="application/json" id="rar-card">' + json.dumps(card) + "</script>"
+            '<script type="application/json" id="rapp-html-manifest">' + json.dumps(manifest) + "</script>"
+            + "".join(f'<script type="application/octet-stream" id="rapp-html-file-{i}-0">' + base64.b64encode(b).decode()
+                      + "</script>" for i, (_, b) in enumerate(rows))).encode()
+
+
+@pytest.mark.parametrize("first,second", [
+    (["alpha"], ["alpha", "beta"]),                    # a one-agent card, then a bundle that also carries it
+    (["alpha", "beta"], ["alpha", "beta", "gamma"]),   # a superset card
+])
+def test_a_card_that_carries_another_cards_agents_never_takes_them(client, drive, monkeypatch, first, second):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    b = {n: AGENT.replace(b"HelloCard", n.capitalize().encode()) for n in ["alpha", "beta", "gamma"]}
+    post(client, "/agents/import", _card_of("First", [(n + "_agent.py", b[n]) for n in first]))
+    post(client, "/agents/import", _card_of("Second", [(n + "_agent.py", b[n]) for n in second]))
+    r = client.post("/drive/eject", json={"filename": second[-1] + "_agent.py"}).get_json()
+    assert sorted(r["removed"]) == sorted(n + "_agent.py" for n in second if n not in first)
+    assert all((drive / (n + "_agent.py")).exists() for n in first)
+    assert {c["title"] for c in client.get("/drive").get_json()["cards"]} == {"First"}
