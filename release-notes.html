@@ -141,6 +141,13 @@
         <li>Exported chats are marked <code>rapp-chat/1</code>, carry those pointers, and replace home folders with <code>~</code> in every message and agent output: Mac (<code>/Users/…</code>), Linux (<code>/home/&lt;name&gt;/…</code>, <code>/root/…</code>), WSL and Windows paths, and paths inside JSON. Names with apostrophes or spaces (up to four words) are covered when a path follows them (<code>C:\Users\Sean O'Brien\…</code>); when no path follows such a name, part of it can stay. A Linux home folder is replaced only when a path follows it (<code>/home/kw/…</code>, not a bare <code>/home/kw</code>), so routes like <code>/home/index</code> stay as written. Web routes such as <code>/users/123</code> and paths right after a web address are left alone. Import also accepts a file that lists its turns under <code>messages</code> instead of <code>turns</code>.</li>
       </ul>
 
+      <h3>Updates follow main exactly</h3>
+      <ul>
+        <li>The installers decide whether to update by commit, not by version number: you're up to date when your install is on the same commit as the release, so a release can never again leave you on older code because two releases shared a number. Messages show both, for example <code>Update available: v0.6.17 (7c3aee5) → v0.6.20 (…)</code>.</li>
+        <li>"Upgrade complete" appears only when your install really is on that commit afterwards. If checking or updating fails (offline, a git error, local commits in the way), you see it in red with the reason, it never claims success, and when the update didn't happen your install starts exactly as it was.</li>
+        <li>Starting the Brainstem no longer pulls code by itself; code changes only in the installer's update step. Pinned installs (<code>--version</code>) work as before.</li>
+      </ul>
+
       <h3>What does not change</h3>
       <ul>
         <li>The agent contract, the <code>/chat</code> contract (one field added), the installer one-liners, and the <code>~/.brainstem</code>, <code>.env</code> and <code>.brainstem_data/</code> layouts.</li>
