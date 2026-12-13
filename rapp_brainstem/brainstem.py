@@ -3473,7 +3473,7 @@ def drive_eject():
     if len(out) > 1:
         message += f" Taken out: {', '.join(out)}."
     if stayed:
-        message += f" Changed after it went in, so it stays as your own agent: {', '.join(stayed)}."
+        message += f" Changed since it went in, so it stays in place as an ordinary agent: {', '.join(stayed)}."
     for fname, v in previous:
         message += (f" The version {fname} replaced is kept as agents/.past/{v['sha256']}.py; to bring it back, "
                     f"rename a copy to {fname} and drop it in.")

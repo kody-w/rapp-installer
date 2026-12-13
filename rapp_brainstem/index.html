@@ -1846,7 +1846,7 @@
   }
 
   async function ejectCard(filename) {
-    if (!confirm(`Eject the card that put in ${filename}? Every agent that insertion put in is taken out, except files you changed since; its copy, and any version it replaced, stay kept in agents/.past/.`)) return;
+    if (!confirm(`Eject the card that put in ${filename}? Every agent that insertion put in is taken out, except files changed since it went in; its copy, and any version it replaced, stay kept in agents/.past/.`)) return;
     try {
       const r = await fetch(`${API}/drive/eject`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename })
