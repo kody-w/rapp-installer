@@ -147,6 +147,13 @@ class GrailReleaseAgent(BasicAgent):
         if branch in ("main", "master", "HEAD"):
             return False, f"on {branch}: a release candidate is a branch, never main"
         version = open(os.path.join(repo, "rapp_brainstem", "VERSION")).read().strip()
+        rule = os.path.join(repo, "tests", "test_version_monotonic.sh")
+        if os.path.exists(rule):           # the repo's own rule is the authority (it knows the burned list)
+            code, out = _run(["bash", rule], repo, timeout=300)
+            last = out.strip().splitlines()[-1] if out.strip() else ""
+            if code:
+                return False, f"tests/test_version_monotonic.sh refused VERSION {version}: {last}"
+            return True, f"branch {branch}, VERSION {version}: {last}"
         tags = [t for t in _git(repo, "tag", "--list").split() if re.search(r"\d+\.\d+\.\d+", t)]
         try:
             main_ver = _git(repo, "show", "origin/main:rapp_brainstem/VERSION").strip()
