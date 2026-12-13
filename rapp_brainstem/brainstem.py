@@ -3303,6 +3303,15 @@ def _drive_read():
         return {}
 
 
+def _drive_write_quietly(d):
+    """Record what an eject that stopped partway already took out; if even that can't be written, the
+    files are still exactly right and the next eject or listing sorts the record out."""
+    try:
+        _drive_write(d)
+    except OSError:
+        pass
+
+
 def _drive_write(d):
     os.makedirs(AGENTS_PATH, exist_ok=True)
     _atomic_write_json(_drive_path(), d)
@@ -3422,22 +3431,29 @@ def drive_eject():
                 try:
                     _store_past_bytes(card_bytes)   # the card's bytes are kept too: eject loses nothing
                 except OSError as err:
-                    _drive_write(d)
+                    _drive_write_quietly(d)
                     return jsonify({"error": f"Couldn't keep {fname} in agents/.past/ ({err}), so it wasn't ejected"
                                              + (f"; already out: {', '.join(out)}." if out else ".")}), 409
                 try:
                     os.remove(path)
                 except OSError as err:         # locked, read-only folder, in use: this one stays in
-                    _drive_write(d)
+                    _drive_write_quietly(d)
                     return jsonify({"error": f"Couldn't take out {fname} ({err.strerror or err}), so it wasn't ejected"
                                              + (f"; already out: {', '.join(out)}." if out else ".")}), 409
                 prior = [v for k, v in _kept_versions(fname) if k == x.get("replaced")
                          and os.path.exists(_past_bytes_path(v["sha256"]))]
                 if prior:
                     previous.append((fname, prior[-1]))
-                _versions_append({"event": "ejected", "agent": fname, "sha256": sha,
-                                  "at": datetime.now(timezone.utc).isoformat(),
-                                  "previous_version": prior[-1]["version"] if prior else None})
+                try:
+                    _versions_append({"event": "ejected", "agent": fname, "sha256": sha,
+                                      "at": datetime.now(timezone.utc).isoformat(),
+                                      "previous_version": prior[-1]["version"] if prior else None})
+                except OSError as err:         # no history line, no eject of this file: put it back exactly
+                    _atomic_write_bytes(path, card_bytes)
+                    _drive_write_quietly(d)
+                    return jsonify({"error": f"Couldn't record ejecting {fname} in agents/.versions.jsonl "
+                                             f"({err.strerror or err}), so it wasn't ejected"
+                                             + (f"; already out: {', '.join(out)}." if out else ".")}), 409
                 out.append(fname)
             d.pop(fname, None)
         _drive_write(d)
@@ -3626,8 +3642,10 @@ def agents_delete(filename):
                 return jsonify({"error": f"Couldn't delete {safe_name} ({e.strerror or e}). Nothing was changed."}), 409
             try:
                 _keep_past_version(safe_name, gone, bool(names), None, "delete", names)
-            except OSError:
-                pass                           # its bytes are kept above; only the history line is missing
+            except OSError as e:               # no history line, no delete: put it back exactly
+                _atomic_write_bytes(filepath, gone)
+                return jsonify({"error": f"Couldn't record the delete of {safe_name} in agents/.versions.jsonl "
+                                         f"({e.strerror or e}), so it wasn't deleted."}), 409
             with _drive_lock:
                 d = _drive_read()
                 if d.pop(safe_name, None) is not None:

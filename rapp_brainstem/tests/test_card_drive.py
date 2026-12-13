@@ -862,3 +862,36 @@ def test_a_hand_edited_drive_file_is_never_acted_on(client, drive, tmp_path):
     assert [c["filename"] for c in client.get("/drive").get_json()["cards"]] == ["alpha_agent.py"]
     assert client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()["removed"] == ["alpha_agent.py"]
     assert outside.exists()
+
+
+# ── Found by the seventeenth review ──
+
+def test_a_delete_whose_history_cant_be_written_changes_nothing(client, drive, monkeypatch):
+    (drive / NAME).write_bytes(AGENT)
+    def no(entry):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(bs, "_versions_append", no)
+    r = client.delete(f"/agents/{NAME}")
+    assert r.status_code == 409 and (drive / NAME).read_bytes() == AGENT
+
+
+def test_an_eject_whose_history_cant_be_written_puts_the_file_back(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    post(client, "/agents/import", card_file())
+    def no(entry):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(bs, "_versions_append", no)
+    r = client.post("/drive/eject", json={"filename": NAME})
+    assert r.status_code == 409 and (drive / NAME).read_bytes() == AGENT
+    assert [c["filename"] for c in client.get("/drive").get_json()["cards"]] == [NAME]
+
+
+def test_an_eject_that_stops_partway_never_500s_even_if_the_drive_cant_be_written(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    post(client, "/agents/import", card_file())
+    locked = _locked(monkeypatch, NAME)
+    def no(d):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(bs, "_drive_write", no)
+    assert client.post("/drive/eject", json={"filename": NAME}).status_code == 409
+    assert (drive / NAME).exists()
