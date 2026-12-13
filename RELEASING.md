@@ -67,7 +67,12 @@ untagged (0.6.17–0.6.19), and installers that compared numbers could not tell.
    own, only HEAD moves. Never `git pull` (it obeys `pull.rebase`), never a reset
    onto the target, so no commit of the user's is ever dropped. Edits to tracked
    files are stashed only if there are any and popped back; if they clash with the
-   update, the installer says so and that they are in `git stash`.
+   update, the installer says so and that they are in `git stash`. A file of the
+   user's own (untracked or ignored) at a path the target adds — say an agent with
+   the name of one the release now ships — is moved aside before the fast-forward
+   and put back over the shipped copy afterwards, and the installer names it (the
+   release's copy stays in git). So an update keeps the user's changes to shipped
+   files, including a shipped agent they replaced or deleted.
    An update only reports success when HEAD then equals `origin/main`. A failed
    fetch or update is printed in red with git's reason and is never reported as
    success. When a step fails, the installer puts the checkout back (HEAD, branch,
@@ -101,11 +106,15 @@ The installer test suite also runs `test_version_monotonic.sh` (rule 1) and
 local git repos, run the way users run it (no `-u`, no pipefail): same commit (no
 update), a new commit with the same VERSION (updates), local commits ahead,
 diverged, or with no common history (untouched), `pull.rebase=true` (still a pure
-fast-forward), edits that clash with the update (kept in the stash, said so), a
-failed fetch, a failed or part-way update (red error, install put back and
-checked), a restore that itself fails (said so), offline with VERSION missing, and
-pins. `install.ps1` cannot run there; the test checks statically that it uses an
-ancestor check and a fast-forward and never resets onto `origin/main`.
+fast-forward), edits that clash with the update (kept in the stash, said so), an
+untracked agent the release now ships (updated, the user's copy kept and named;
+put back exactly when the update fails), a failed fetch, a failed or part-way
+update (red error, install put back and checked), a restore that itself fails
+(said so), offline with VERSION missing, and pins. It also checks statically that
+`install.ps1` uses an ancestor check and a fast-forward and never resets onto
+`origin/main`. `install.ps1` itself is run by `tests/test_update_decision.ps1`,
+the Windows twin of the same update paths, under Windows PowerShell 5.1 in CI
+(the `ps-update-decision` job); it cannot run on macOS or Linux.
 
 The installer test suite includes `test_preflight_local.sh`, an offline regression:
 installer launch, port binding, HTTP responses, process liveness, and signals are
