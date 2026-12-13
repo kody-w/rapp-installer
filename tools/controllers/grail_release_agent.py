@@ -176,16 +176,17 @@ class GrailReleaseAgent(BasicAgent):
             ("installer tests", f"PATH=\"{os.path.dirname(py)}:$PATH\" bash tests/test_installer.sh", repo),
         ]
         stress = os.path.join(rb, "tests", "test_card_drive_stress.py")
+        long_path = os.path.join(rb, "tests", "_tmp_long_stress_test.py")
         if os.path.exists(stress):
-            long_path = os.path.join(rb, "tests", "_tmp_long_stress_test.py")
-            with open(stress) as f:
-                src = f.read().replace("range(6))", "range(6, 306))")
-            with open(long_path, "w") as f:
-                f.write(src)
             steps.append(("long stress", [py, "-m", "pytest", long_path, "-q", "-p", "no:cacheprovider"], rb))
         log = []
         try:
             for label, cmd, cwd in steps:
+                if label == "long stress":       # written only now, so the suite above never collects it
+                    with open(stress) as f:
+                        src = f.read().replace("range(6))", "range(6, 306))")
+                    with open(long_path, "w") as f:
+                        f.write(src)
                 code, out = _run(cmd, cwd)
                 tail = out.strip().splitlines()[-1] if out.strip() else ""
                 log.append(f"{label}: exit {code}: {tail}")
