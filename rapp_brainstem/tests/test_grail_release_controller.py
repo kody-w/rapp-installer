@@ -15,6 +15,16 @@ def sh(cwd, *cmd):
     subprocess.run(cmd, cwd=cwd, check=True, capture_output=True)
 
 
+@pytest.fixture(autouse=True)
+def _no_machine_git_config(tmp_path, monkeypatch):
+    """Every test sees an empty git config, whatever the machine (or preflight's sandbox) has: a test that needs
+    one sets GIT_CONFIG_GLOBAL itself."""
+    empty = tmp_path / "empty.gitconfig"
+    empty.write_text("[user]\n\tname = test\n\temail = test@localhost\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
 @pytest.fixture
 def repo(tmp_path):
     origin = tmp_path / "origin"
@@ -250,6 +260,19 @@ def test_field_an_install_following_rapp_installer_behind_takes_the_update_truth
     left = os.listdir(tmp_path / "scratch")
     assert len(left) == 1 and left[0].endswith(".install.log"), "the copy is removed; only the installer's log is kept"
     assert "Upgrade complete: v0.6.21" in (tmp_path / "scratch" / left[0]).read_text()
+
+
+def test_field_reads_the_origin_as_configured_not_as_a_url_rewrite_sends_it(repo, tmp_path, stub, monkeypatch):
+    """Preflight's sandbox (and any machine) may rewrite the rapp-installer URL with url.<x>.insteadOf. The install
+    still follows rapp-installer: field reads remote.origin.url as written, never the rewritten fetch URL."""
+    monkeypatch.setenv("STUB_MODE", "honest")
+    cfg = tmp_path / "global.gitconfig"
+    cfg.write_text('[url "file:///nowhere/fake-origin.git"]\n\tinsteadOf = https://github.com/kody-w/rapp-installer.git\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    inst = make_install(tmp_path, "home_rewritten")
+    ok, detail, extra = field(agent(), repo, tmp_path, stub, [inst])
+    assert ok, detail
+    assert extra["installs"][0]["origin"] == "kody-w/rapp-installer"
 
 
 def test_field_runs_an_installer_given_by_a_relative_path(repo, tmp_path, stub, monkeypatch):

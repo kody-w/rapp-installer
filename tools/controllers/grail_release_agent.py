@@ -469,7 +469,9 @@ class GrailReleaseAgent(BasicAgent):
             rec["refusals"].append(f"{root}: no git install at {src}")
             return rec
         # 1. Read the real install. Only read: remote, HEAD, locks.
-        origin = self._rgit(src, "remote", "get-url", "origin")
+        # As configured: never through url.<x>.insteadOf, which a machine (or preflight's sandbox) may use to
+        # send the same origin elsewhere. Which repo the install follows is what its config says.
+        origin = self._rgit(src, "config", "--get", "remote.origin.url")
         rec["origin"] = self._origin_name(origin)
         rec["real_head"] = self._rgit(src, "rev-parse", "--verify", "--quiet", "HEAD")
         rec["real_branch"] = self._rgit(src, "symbolic-ref", "-q", "--short", "HEAD") or "detached"
