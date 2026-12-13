@@ -1617,7 +1617,7 @@ def _kept_versions(name, log=None):
     return [(k, dict(e, restored=k in restored)) for k, e in kept]
 
 
-def _keep_past_version(name, octets, worked, replaced_by=None, how="drop", agents=None):
+def _keep_past_version(name, octets, worked, replaced_by=None, how="drop", agents=None, whole=False):
     """Record the replaced bytes of agents/<name> as its next version. Returns k. Numbers come from
     the append-only log, so none is ever used twice while agents/.versions.jsonl is kept."""
     with _agents_write_lock:
@@ -1626,7 +1626,7 @@ def _keep_past_version(name, octets, worked, replaced_by=None, how="drop", agent
         k = 1 + max([v for v, _ in kept] + [0])
         entry = {"event": "kept", "agent": name, "version": k, "sha256": sha, "worked": bool(worked),
                  "at": datetime.now(timezone.utc).isoformat(), "replaced_by": replaced_by, "how": how,
-                 "agents": sorted(agents or [])}
+                 "agents": sorted(agents or []), "whole": bool(whole and worked)}
         card = _drive_read().get(name)
         if isinstance(card, dict) and card.get("sha256") == sha:
             entry["card"] = card              # it came from a card: eject brings that card's entry back
@@ -3403,7 +3403,7 @@ def drive_eject():
                         and v["sha256"] != sha and os.path.exists(_past_bytes_path(v["sha256"]))]
             # Only a version that was answering comes back: its agent names are on record, so a clash with
             # an agent chosen since is known exactly, without running it. One that never answered stays kept.
-            back = [(k, v) for k, v in replaced if v.get("worked") is True
+            back = [(k, v) for k, v in replaced if v.get("worked") is True and v.get("whole") is True
                     and isinstance(v.get("agents"), list) and v["agents"]]
             left = [(k, v) for k, v in replaced if (k, v) not in back]
             try:
@@ -3427,7 +3427,22 @@ def drive_eject():
                     return jsonify({"error": f"Ejecting {e.get('title') or name} would bring back the version before it, "
                                              f"but its agent name {clash[0][0]} is now used by {clash[0][1]}. Delete or "
                                              "rename that agent first. Nothing was changed."}), 409
+                before_q = {(q["file"], q["reason"]) for q in _quarantine_snapshot()}   # just loaded: fresh
                 _atomic_write_bytes(path, old)
+                try:
+                    _load_agents_unlocked()
+                except Exception:
+                    pass
+                lost = [q for q in _quarantine_snapshot() if (q["file"], q["reason"]) not in before_q]
+                if lost:                       # it came back under a name someone else holds now: undo
+                    _atomic_write_bytes(path, card_bytes)
+                    try:
+                        _load_agents_unlocked()
+                    except Exception:
+                        pass
+                    return jsonify({"error": f"Ejecting {e.get('title') or name} would bring back the version before it, "
+                                             f"but then {lost[0]['file']} couldn't load ({lost[0]['reason']}). "
+                                             "Nothing was changed."}), 409
                 _versions_append({"event": "restored", "agent": name, "version": k,
                                   "at": datetime.now(timezone.utc).isoformat(), "why": "eject",
                                   "card_sha256": sha})
@@ -3448,8 +3463,8 @@ def drive_eject():
                         "message": f"Ejected {e.get('title') or name}. {name} was changed after it went in, so it stays."})
     left_note = ""
     if not kept and not restored and left:
-        left_note = (f" The version before it never loaded here, so it wasn't put back; it's kept as "
-                     f"agents/.past/{left[-1][1]['sha256']}.py if you want it.")
+        left_note = (f" The version before it wasn't fully answering when the card replaced it, so it wasn't put "
+                     f"back; it's kept as agents/.past/{left[-1][1]['sha256']}.py if you want it.")
     return jsonify({"status": "ok", "ejected": True, "kept": False, "restored": bool(restored),
                     "message": f"Ejected {e.get('title') or name}."
                                + (" The version before it is back." if restored else "") + left_note})
@@ -3679,14 +3694,16 @@ def _install_agent_payload(safe_name, payload, how="drop"):
         # agent anyway). One that doesn't answer is kept too, in agents/.past/, where it doesn't load.
         here = os.path.normcase(os.path.abspath(filepath))
         old_sha = hashlib.sha256(previous_payload).hexdigest()
+        if _SEEN_SHA.get(filepath) != old_sha:      # written since the last load: ask the loader itself
+            try:
+                _load_agents_unlocked()
+            except Exception:
+                pass
         fresh = _LOADED_SHA.get(filepath) == old_sha
         previous_worked = sorted(n for n, f in _AGENT_FILES.items()
                                  if fresh and os.path.normcase(os.path.abspath(f)) == here)
-        if not previous_worked and _SEEN_SHA.get(filepath) != old_sha:   # written since the last load
-            try:
-                previous_worked = sorted(_load_agent_from_file(filepath))
-            except Exception:
-                previous_worked = []
+        with _quarantine_lock:
+            whole = fresh and filepath not in _quarantined_agents      # every agent in the file answered
         if previous_payload != payload:
             try:
                 _store_past_bytes(previous_payload)   # kept before anything is overwritten
@@ -3740,7 +3757,7 @@ def _install_agent_payload(safe_name, payload, how="drop"):
     if previous_payload is not None and previous_payload != payload:
         try:
             k = _keep_past_version(safe_name, previous_payload, bool(previous_worked),
-                                   hashlib.sha256(payload).hexdigest(), how, previous_worked)
+                                   hashlib.sha256(payload).hexdigest(), how, previous_worked, whole)
         except OSError as e:               # e.g. a file held open on Windows: never half-replace
             _atomic_write_bytes(filepath, previous_payload)
             load_agents()

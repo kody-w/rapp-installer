@@ -716,7 +716,7 @@ def test_a_version_that_never_answered_never_comes_back_over_an_agent_you_chose(
     client.delete("/agents/alpha_agent.py")
     drop_py(client, notes.replace(b"hello from a card", b"zulu"), name="zulu_agent.py")
     r = client.post("/drive/eject", json={"filename": "mid_agent.py"}).get_json()
-    assert r["restored"] is False and "never loaded here" in r["message"]
+    assert r["restored"] is False and "wasn't fully answering" in r["message"]
     assert bs.load_agents()["Notes"].perform() == "zulu" and not bs._quarantine_snapshot()
 
 
@@ -729,3 +729,23 @@ def test_a_name_that_only_appears_in_an_agents_data_never_blocks_eject(client, d
     post(client, "/agents/import", card_file())
     r = client.post("/drive/eject", json={"filename": NAME}).get_json()
     assert r["restored"] is True and set(bs.load_agents()) >= {"Weather", "Planner"}
+
+# ── Found by the ninth review; reproduced before it was fixed ──
+
+def test_a_file_that_only_partly_answered_never_comes_back_over_an_agent_you_chose(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    notes = AGENT.replace(b"HelloCard", b"Notes")
+    (drive / "alpha_agent.py").write_bytes(notes)
+    two = (notes.replace(b"hello from a card", b"mid-old notes")
+           + b"\n\nclass MidToolAgent(NotesAgent):\n    def __init__(self):\n        super().__init__()\n"
+             b"        self.name = 'MidTool'\n        self.metadata = dict(self.metadata, name='MidTool')\n")
+    (drive / "mid_agent.py").write_bytes(two)                          # MidTool answers, its Notes is a duplicate
+    agents = bs.load_agents()
+    assert "MidTool" in agents and agents["Notes"].perform() == "hello from a card"
+    card = card_file(AGENT.replace(b"HelloCard", b"Mid")).replace(b"hello_card_agent.py", b"mid_agent.py")
+    assert post(client, "/agents/import", card).get_json()["status"] == "ok"
+    client.delete("/agents/alpha_agent.py")
+    drop_py(client, notes.replace(b"hello from a card", b"zulu"), name="zulu_agent.py")
+    r = client.post("/drive/eject", json={"filename": "mid_agent.py"}).get_json()
+    assert r["restored"] is False and "wasn't fully answering" in r["message"]
+    assert bs.load_agents()["Notes"].perform() == "zulu" and not bs._quarantine_snapshot()
