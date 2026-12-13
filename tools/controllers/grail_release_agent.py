@@ -266,7 +266,10 @@ class GrailReleaseAgent(BasicAgent):
                          repo, timeout=120)
         if code:
             return False, f"couldn't read PR {pr}: {out.strip()[-300:]}"
-        data = json.loads(out[out.index("{"):])
+        try:                                   # the JSON object only: gh may print hints after it
+            data = json.JSONDecoder().raw_decode(out[out.index("{"):])[0]
+        except ValueError as e:
+            return False, f"couldn't read gh's answer for PR {pr}: {e}"
         if data.get("headRefOid") != sha:
             return False, f"PR {pr} is at {str(data.get('headRefOid'))[:7]}, not {sha[:7]}: push this commit first"
         checks = data.get("statusCheckRollup") or []

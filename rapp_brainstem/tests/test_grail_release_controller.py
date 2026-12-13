@@ -138,3 +138,17 @@ def test_ready_only_when_every_ring_is_green_for_the_same_commit_and_never_merge
     assert out.startswith(f"Ready: every ring is green for {sha[:7]}. Merging and tagging are the owner's.")
     src = open(g.__file__).read()
     assert '"merge"' not in src and "git tag " not in src and "push origin main" not in src
+
+
+def test_ci_reads_the_checks_even_when_gh_prints_hints_after_them(repo, monkeypatch):
+    a = agent()
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    answer = json.dumps({"headRefOid": sha, "statusCheckRollup": [{"name": "static", "conclusion": "SUCCESS"},
+                                                                  {"name": "e2e", "conclusion": "SUCCESS"}]})
+    hint = "\nhint: if you need to wait for this pull request ...\n  - It prints the first event as a JSON line {x}\n"
+    monkeypatch.setattr(g, "_run", lambda cmd, cwd, **k: (0, answer + hint))
+    ok, detail = a._ci(str(repo), pr="57", sha=sha)
+    assert ok, detail
+    monkeypatch.setattr(g, "_run", lambda cmd, cwd, **k: (0, answer.replace("SUCCESS", "FAILURE", 1) + hint))
+    ok, detail = a._ci(str(repo), pr="57", sha=sha)
+    assert not ok and "static" in detail
