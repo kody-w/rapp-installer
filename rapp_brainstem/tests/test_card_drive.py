@@ -712,3 +712,32 @@ def test_a_damaged_drive_entry_is_ignored(client, drive):
     (drive / ".drive.json").write_text(json.dumps({NAME: "not a record", "x_agent.py": 5}))
     assert post(client, "/agents/import", card_file(), accept=ACCEPT).get_json()["status"] == "ok"
     assert [c["title"] for c in client.get("/drive").get_json()["cards"]] == ["Hello Card"]
+
+
+# ── Found by the twelfth review ──
+
+def test_an_edited_card_agent_leaves_the_drive_on_eject_and_is_yours(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    post(client, "/agents/import", card_file())
+    (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"edited"))
+    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
+    assert r["stayed"] == [NAME] and (drive / NAME).exists()
+    assert client.get("/drive").get_json()["cards"] == []
+    assert client.post("/drive/eject", json={"filename": NAME}).status_code == 404
+    assert client.delete(f"/agents/{NAME}").get_json()["status"] == "ok"           # an ordinary agent now
+
+
+def test_ejecting_a_card_never_takes_an_agent_another_card_put_in(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    alpha = AGENT.replace(b"HelloCard", b"Alpha")
+    beta = AGENT.replace(b"HelloCard", b"Beta")
+    gamma = AGENT.replace(b"HelloCard", b"Gamma")
+    post(client, "/agents/import", _two_agent_card(alpha, beta, title="X"))
+    y = _two_agent_card(alpha, gamma, title="Y").replace(b"beta_agent.py", b"gamma_agent.py")
+    assert "Already here" in post(client, "/agents/import", y).get_json()["message"]
+    r = client.post("/drive/eject", json={"filename": "beta_agent.py".replace("beta", "gamma")}).get_json()
+    assert r["removed"] == ["gamma_agent.py"]
+    assert {"Alpha", "Beta"} <= set(bs.load_agents()) and "Gamma" not in bs.load_agents()
+    cards = client.get("/drive").get_json()["cards"]
+    assert sorted(c["filename"] for c in cards) == ["alpha_agent.py", "beta_agent.py"]
+    assert client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()["removed"] == ["alpha_agent.py", "beta_agent.py"]

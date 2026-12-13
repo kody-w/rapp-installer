@@ -3404,7 +3404,8 @@ def drive_eject():
             path = os.path.join(AGENTS_PATH, fname)
             sha = _file_sha(path)
             if sha is not None and sha != x.get("sha256"):
-                stayed.append(fname)           # changed after it went in: it's yours now
+                stayed.append(fname)           # changed after it went in: it's yours now, an ordinary agent
+                d.pop(fname, None)
                 continue
             if sha is not None:
                 with open(path, "rb") as fh:
@@ -3431,8 +3432,10 @@ def drive_eject():
     except Exception:
         pass
     message = f"Ejected {e.get('title') or name}."
+    if len(out) > 1:
+        message += f" Taken out: {', '.join(out)}."
     if stayed:
-        message += f" Changed after it went in, so it stays: {', '.join(stayed)}."
+        message += f" Changed after it went in, so it stays as your own agent: {', '.join(stayed)}."
     for fname, v in previous:
         message += (f" The version {fname} replaced is kept as agents/.past/{v['sha256']}.py; to bring it back, "
                     f"rename a copy to {fname} and drop it in.")
@@ -3514,13 +3517,13 @@ def _insert_card_locked(c):
     with _drive_lock:
         d = _drive_read()
         for a, row in zip(c["agents"], done):
-            if row["put_in"] or (isinstance(d.get(a["filename"]), dict) and d[a["filename"]].get("sha256") == a["sha256"]):
+            if row["put_in"]:                    # only what this insertion put in is this card's to eject
                 d[a["filename"]] = {"title": c["title"], "seed": c["seed"], "sha256": a["sha256"], "reviewed": row["reviewed"],
                                     "inserted_at": datetime.now(timezone.utc).isoformat(),
-                                    "plays": (d.get(a["filename"]) or {}).get("plays", 0) if not row["put_in"] else 0,
-                                    "agents": row["agents"], "insertion": insertion,
-                                    "replaced": row["replaced"] if row["put_in"] else d[a["filename"]].get("replaced")}
-            # an agent that was already here, exactly, stays yours: the card didn't put it in, so eject won't take it
+                                    "plays": 0, "agents": row["agents"], "insertion": insertion,
+                                    "replaced": row["replaced"]}
+            # an agent that was already here, exactly, keeps the record it had (yours, or the card that put it
+            # in): this card didn't put it in, so ejecting this card never takes it
         _drive_write(d)
     there = [r["filename"] for r in done if not r["put_in"]]
     message = f"Inserted {c['title']}" + (f" ({len(done)} agents)." if len(done) > 1 else ".")
