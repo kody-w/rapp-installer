@@ -55,13 +55,25 @@ untagged (0.6.17–0.6.19), and installers that compared numbers could not tell.
    pins resolve. Tags are never moved or deleted.
 3. **Updates are decided by commit, not by number.** An unpinned install fetches
    `origin/main` and compares it with its own HEAD: the same commit means "already up
-   to date", a different commit means update — whatever the VERSION files say.
-   VERSION is only shown in messages. So **anything merged to `main` reaches every
-   user on their next run**, bumped or not; that is why rule 1 is enforced.
+   to date"; a HEAD that is a strict ancestor of `origin/main` is updated —
+   whatever the VERSION files say. VERSION is only shown in messages. So **anything
+   merged to `main` reaches every install that is behind `main` on its next run**,
+   bumped or not; that is why rule 1 is enforced.
+   An install with commits of its own that aren't on `main` (ahead of it, or
+   diverged), or with no history in common with `main`, is **not updated**: it is
+   left exactly as it is, the installer says so in one line, and it starts as it is.
+   An update is a fast-forward only — `git merge --ff-only`, or `git checkout -B main`
+   for a detached (formerly pinned) HEAD; if that local `main` has commits of its
+   own, only HEAD moves. Never `git pull` (it obeys `pull.rebase`), never a reset
+   onto the target, so no commit of the user's is ever dropped. Edits to tracked
+   files are stashed only if there are any and popped back; if they clash with the
+   update, the installer says so and that they are in `git stash`.
    An update only reports success when HEAD then equals `origin/main`. A failed
    fetch or update is printed in red with git's reason and is never reported as
-   success; when nothing moved, the existing install starts exactly as before.
-   `--version vX.Y.Z` pins still check out the tag, as before.
+   success. When a step fails, the installer puts the checkout back (HEAD, branch,
+   tracked edits, stash) and checks it before printing "Nothing was changed"; if it
+   cannot, it says what state the checkout is in and whether the edits are in
+   `git stash`. `--version vX.Y.Z` pins still check out the tag, as before.
 4. **Code changes only in the update step.** Launch never pulls or fetches. The
    installers change `~/.brainstem/src` in one place (`check_for_upgrade` +
    `install_brainstem` in `install.sh`; `Check-ForUpgrade` + `Install-Brainstem` in
@@ -86,8 +98,14 @@ bash -n ../install.sh && bash ../tests/test_installer.sh
 
 The installer test suite also runs `test_version_monotonic.sh` (rule 1) and
 `test_update_decision.sh`, which drives the real `install.sh` update step against
-local git repos: same commit (no update), a new commit with the same VERSION
-(updates), a failed fetch or update (red error, install untouched), and pins.
+local git repos, run the way users run it (no `-u`, no pipefail): same commit (no
+update), a new commit with the same VERSION (updates), local commits ahead,
+diverged, or with no common history (untouched), `pull.rebase=true` (still a pure
+fast-forward), edits that clash with the update (kept in the stash, said so), a
+failed fetch, a failed or part-way update (red error, install put back and
+checked), a restore that itself fails (said so), offline with VERSION missing, and
+pins. `install.ps1` cannot run there; the test checks statically that it uses an
+ancestor check and a fast-forward and never resets onto `origin/main`.
 
 The installer test suite includes `test_preflight_local.sh`, an offline regression:
 installer launch, port binding, HTTP responses, process liveness, and signals are
@@ -196,8 +214,8 @@ git push origin main "v$VERSION" "brainstem-v$VERSION"
 
 Rules:
 - `rapp_brainstem/VERSION` is above every released number (rule 1). Installed
-  machines do NOT use it to decide: they update whenever `origin/main` is a different
-  commit from theirs (rule 3). The number is what users and `/health` see.
+  machines do NOT use it to decide: they update whenever their commit is behind
+  `origin/main` (rule 3). The number is what users and `/health` see.
 - Every release gets a `vX.Y.Z` tag and a `brainstem-vX.Y.Z` tag, both on the
   release merge commit (rule 2). Tags are never moved or deleted.
 - Merge only a branch whose **final commit** passed the full preflight.
@@ -239,9 +257,10 @@ git commit -am "release: vX.Y.Z+1 — revert vX.Y.Z"
 
 Never rewind `main` (`git reset` + force-push). Installs follow `main` by commit
 (rule 3): a revert moves `main` forward, so every install takes it on its next
-run. `install.sh` updates with `git pull`, which never moves an install backwards:
-an install that already has the newer commit does not follow a rewound `main` — its
-update step reports a red error and keeps the bad code.
+run. Both installers update by fast-forward only, which never moves an install
+backwards: an install that already has the newer commit is ahead of a rewound
+`main`, so it is not updated (the installer says it has commits that aren't on
+main) and keeps the bad code.
 
 **Pin an affected user to a known-good version (fixes one machine now):**
 

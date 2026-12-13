@@ -143,8 +143,10 @@
 
       <h3>Updates follow main exactly</h3>
       <ul>
-        <li>The installers decide whether to update by commit, not by version number: you're up to date when your install is on the same commit as the release, so a release can never again leave you on older code because two releases shared a number. Messages show both, for example <code>Update available: v0.6.17 (7c3aee5) → v0.6.20 (…)</code>.</li>
-        <li>"Upgrade complete" appears only when your install really is on that commit afterwards. If checking or updating fails (offline, a git error, local commits in the way), you see it in red with the reason, it never claims success, and when the update didn't happen your install starts exactly as it was.</li>
+        <li>The installers decide whether to update by commit, not by version number: you're up to date when your install is on the same commit as the release, and an install that is behind it is moved forward to it, so a release can never again leave you on older code because two releases shared a number. Messages show both, for example <code>Update available: v0.6.17 (7c3aee5) → v0.6.20 (…)</code>.</li>
+        <li>If your install has commits of its own that aren't on main (or no history in common with it), the installer doesn't update it: it says so in one line and starts it exactly as it is. It never removes your commits.</li>
+        <li>An update only moves your install forward along main, whatever your git settings (<code>pull.rebase</code> included); it never rewrites history. Edits you made to the Brainstem's own files are set aside and put back afterwards; if they clash with the update, the installer says so and they stay in <code>git stash</code>. Your soul, <code>.env</code> and custom agents are kept, as before.</li>
+        <li>"Upgrade complete" appears only when your install really is on that commit afterwards. If checking or updating fails (offline, a git error), you see it in red with the reason and it never claims success. If an update fails part-way, the installer puts your install back as it was and checks it before saying "Nothing was changed"; if it can't, it says so, and says when your edits are in <code>git stash</code>.</li>
         <li>Starting the Brainstem no longer pulls code by itself; code changes only in the installer's update step. Pinned installs (<code>--version</code>) work as before.</li>
       </ul>
 
