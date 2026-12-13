@@ -403,6 +403,45 @@ check "says the edits are in git stash, and they are" \
     'has "Your edits to tracked files are saved in git stash" && git -C "$SRC" stash show -p | grep -q USER-SOUL-EDIT'
 show_log_on_fail "$f0"
 
+# ── 15b. A stale .git/index.lock, clean tree → fails before changing anything ──
+# The owner's real install had an empty index.lock 42 hours old. The merge and
+# every restore command fail on it, yet nothing changed: the check decides.
+echo "--- stale .git/index.lock, clean tree: fails, says nothing was changed and why ---"
+new_case staleLock
+f0=$FAIL
+git -C "$SRC" checkout --quiet -- rapp_brainstem/soul.md
+A="$(head_of)"
+publish_commit N >/dev/null
+LOCK="$(cd "$SRC/.git" && pwd)/index.lock"
+: > "$LOCK"
+BEFORE="$(snapshot)"
+run_installer
+check "the update fails, on git's lock" 'has "Update failed: fatal: Unable to create" || has "Update failed: error: Unable to create"'
+check "says nothing was changed (and is never called a mix)" \
+    'has "Nothing was changed — keeping your current install (v0.6.20, ${A:0:7})" && lacks "could not be put back" && lacks "a mix of the two versions"'
+check "names the lock file as the reason, and says when it can be removed" \
+    'has "Why: git'"'"'s lock file is there: $LOCK" && has "If no git program is running, it can be removed"'
+check "HEAD unchanged, install exactly as before" '[ "$(head_of)" = "$A" ] && [ "$(snapshot)" = "$BEFORE" ]'
+check "the lock is left for the owner, never removed by the installer" '[ -e "$LOCK" ]'
+check "launches the old commit, never claims success" 'has "STUB launch at $A" && lacks "Upgrade complete" && lacks "installed!"'
+show_log_on_fail "$f0"
+
+# ── 15c. A stale lock with tracked edits → stash fails first; same truth ──────
+echo "--- stale .git/index.lock, tracked edits: fails, nothing changed, reason named ---"
+new_case staleLockEdits
+f0=$FAIL
+A="$(head_of)"
+publish_commit O >/dev/null
+LOCK="$(cd "$SRC/.git" && pwd)/index.lock"
+: > "$LOCK"
+BEFORE="$(snapshot)"
+run_installer
+check "says the update failed and nothing was changed" \
+    'has "Update failed:" && has "Nothing was changed — keeping your current install (v0.6.20, ${A:0:7})"'
+check "names the lock file as the reason" 'has "Why: git'"'"'s lock file is there: $LOCK"'
+check "install exactly as before, edits in the tree, lock left" '[ "$(snapshot)" = "$BEFORE" ] && [ -e "$LOCK" ]'
+show_log_on_fail "$f0"
+
 # ── 16. Offline and VERSION missing → no crash, truthful, untouched ──────────
 echo "--- offline and VERSION missing: truthful, untouched, launched ---"
 new_case offnover
@@ -503,6 +542,68 @@ else
     check "never calls the shipped file the user's own" 'lacks "Kept your own"'
 fi
 show_log_on_fail "$f0"
+
+# ── 21. Every localhost URL names the port the server will bind ────────────
+# On the owner's real install (PORT=50812 in the environment) the installer said
+# "sign in at http://localhost:7071/login" while the server started on 50812.
+# This runs the REAL launch_brainstem with only its outside world stubbed: the
+# sign-in request fails (so the hint is printed), /health answers at once, and
+# `open` records the URL instead of opening a browser.
+echo "--- the sign-in hint, health poll and browser use the server's real port ---"
+run_launch() {   # <case> <PORT value, or -unset-> <.env contents>
+    local d="$WORK/launch-$1"
+    mkdir -p "$d/home/.brainstem/src/rapp_brainstem" "$d/home/.brainstem/venv/bin"
+    printf '%s' "$3" > "$d/home/.brainstem/src/rapp_brainstem/.env"
+    printf '#!/bin/bash\nexit 0\n' > "$d/home/.brainstem/venv/bin/python"
+    chmod +x "$d/home/.brainstem/venv/bin/python"
+    : > "$d/urls"
+    set +e
+    (
+        set +u +o pipefail
+        export HOME="$d/home"
+        # shellcheck disable=SC1090
+        source "$LIB"
+        if [ "$2" = "-unset-" ]; then unset PORT; else export PORT="$2"; fi
+        curl() {
+            case "$*" in
+                *github.com*) return 22 ;;
+                *localhost*) printf 'HEALTH %s\n' "${@: -1}" >> "$d/urls"; return 0 ;;
+            esac
+            return 1
+        }
+        open() { printf 'OPEN %s\n' "$1" >> "$d/urls"; }
+        xdg-open() { open "$@"; }
+        lsof() { :; }
+        launch_brainstem
+        wait
+    ) < /dev/null > "$d/out.log" 2>&1
+    set -e
+    LAUNCH_OUT="$(sed $'s/\033\\[[0-9;]*m//g' "$d/out.log")"
+    LAUNCH_URLS="$(cat "$d/urls")"
+}
+launch_names() {   # every localhost URL the run showed or used names this port, and no other
+    local want="localhost:$1" all
+    all="$(printf '%s\n%s\n' "$LAUNCH_OUT" "$LAUNCH_URLS" | grep -o 'localhost:[0-9]*' | sort -u)"
+    [ "$all" = "$want" ] && grep -qF "sign in at http://$want/login" <<< "$LAUNCH_OUT" \
+        && grep -qxF "HEALTH http://$want/health" <<< "$LAUNCH_URLS" && grep -qxF "OPEN http://$want" <<< "$LAUNCH_URLS"
+}
+f0=$FAIL
+run_launch envport 50812 $'PORT=9000\n'
+check "PORT in the environment wins (as python-dotenv leaves it): 50812" 'launch_names 50812'
+[ "$FAIL" -eq "$f0" ] || printf '    | %s\n' "$LAUNCH_OUT" "$LAUNCH_URLS"
+run_launch dotenv -unset- $'GITHUB_MODEL=auto\nPORT=8123\n'
+check "no PORT in the environment: .env's PORT=8123" 'launch_names 8123'
+run_launch dotenvq -unset- $'PORT=1\nexport PORT="8124"  # mine\n'
+check "the last PORT= line in .env, quoted and exported: 8124" 'launch_names 8124'
+run_launch default -unset- $'GITHUB_MODEL=auto\n'
+check "no PORT anywhere: the default, 7071" 'launch_names 7071'
+run_launch blank -unset- $'PORT=\n'
+check "a blank PORT= in .env: 7071, as brainstem.py falls back" 'launch_names 7071'
+run_launch junk abc $'PORT=8125\n'
+check "a PORT that is not a number: 7071, as brainstem.py falls back" 'launch_names 7071'
+check "no user-facing localhost URL in install.sh names 7071 by hand" \
+    '! grep -v "^[[:space:]]*#" "$INSTALLER" | grep -q "localhost:7071"'
+check "nor in install.ps1" '! grep -v "^[[:space:]]*#" "$REPO_ROOT/install.ps1" | grep -q "localhost:7071"'
 
 # ── 9. Launch never changes code ─────────────────────────────────────────────
 echo "--- launch has no update of its own ---"

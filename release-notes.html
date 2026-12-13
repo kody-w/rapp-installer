@@ -90,12 +90,44 @@
     <p>Changelog for the RAPP Brainstem project.</p>
   </div>
 
+  <!-- ── v0.6.21 ── -->
+  <div class="release">
+    <div class="release-header">
+      <span class="release-version">v0.6.21</span>
+      <span class="release-date">December 13, 2026</span>
+      <span class="release-tag">Latest</span>
+    </div>
+    <div class="release-body">
+
+      <div class="highlight">
+        A fix release for the installer. Running the v0.6.20 one-liner on a copy of a real, long-used install found what our own test installs had not: an update that failed without changing anything was reported as a possible mix of two versions, and the sign-in hint could name the wrong port.
+      </div>
+
+      <h3>Honest messages when an update fails</h3>
+      <ul>
+        <li>When an update fails before it changes anything, the installer now says "Nothing was changed". Before, if git's own clean-up steps failed too (as they do when git has left a lock file behind), it said your install "may be a mix of the two versions" even though it was exactly as before. The installer now decides by checking your install's commit, branch, tracked files and stash against how they were before the update, and it still reports anything it could not put back.</li>
+        <li>When git's lock file (<code>.git/index.lock</code> in <code>~/.brainstem/src</code>) is there, the installer names it as the reason and says it can be removed if no git program is running. It never removes the file for you. A git program that stops part-way leaves this file behind, and until it is removed the installer cannot update your install.</li>
+        <li>The sign-in hint, the wait for the server and the browser tab now use the port the Brainstem will really run on: <code>PORT</code> from your environment if it is set, else <code>PORT</code> in your <code>.env</code>, else 7071. Before, they always said 7071.</li>
+      </ul>
+
+      <h3>Good to know</h3>
+      <ul>
+        <li>An install updates to the <code>main</code> branch of its own git <code>origin</code>. If <code>~/.brainstem/src</code> was cloned from another repository, it follows that repository, not this one. See where yours points with <code>git -C ~/.brainstem/src remote get-url origin</code>.</li>
+      </ul>
+
+      <h3>What does not change</h3>
+      <ul>
+        <li>The default port (7071), the agent contract, the <code>/chat</code> contract, the installer one-liners, and the <code>~/.brainstem</code>, <code>.env</code> and <code>.brainstem_data/</code> layouts.</li>
+      </ul>
+
+    </div>
+  </div>
+
   <!-- ── v0.6.20 ── -->
   <div class="release">
     <div class="release-header">
       <span class="release-version">v0.6.20</span>
       <span class="release-date">December 12, 2026</span>
-      <span class="release-tag">Latest</span>
     </div>
     <div class="release-body">
 

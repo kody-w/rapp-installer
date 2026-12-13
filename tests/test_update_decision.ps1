@@ -385,6 +385,31 @@ Check "never claims success" { (Lacks "Upgrade complete") -and (Lacks "installed
 Check-UpgradeClaim
 Show-LogOnFail $f0
 
+# -- 7b. A stale .git/index.lock, clean tree: fails before changing anything -----
+# The owner's real install had an empty index.lock 42 hours old. The merge and
+# every restore command fail on it, yet nothing changed: the check decides.
+Write-Host "--- stale .git/index.lock, clean tree: fails, says nothing was changed and why ---"
+New-Case 'staleLock'
+$f0 = $script:FAIL
+Gs @('checkout', '--quiet', '--', 'rapp_brainstem/soul.md') | Out-Null
+$A = Head-Of
+Publish-Commit 'N' | Out-Null
+$LockFile = Join-Path $script:SRC '.git\index.lock'
+[System.IO.File]::WriteAllText($LockFile, "")
+$BEFORE = Snapshot
+Run-Installer
+Check "the update fails, on git's lock" { (Has "[red]  [X] Update failed: ") -and (Has "index.lock") }
+Check "says nothing was changed (and is never called a mix)" {
+    (Has "[red]      Nothing was changed - keeping your current install (v0.6.20, $(Short $A)).") -and (Lacks "could not be put back") -and (Lacks "a mix of the two versions")
+}
+Check "names the lock file as the reason, and says when it can be removed" {
+    (Has "Why: git's lock file is there: ") -and (Has "If no git program is running, it can be removed")
+}
+Check "HEAD unchanged, install exactly as before" { ((Head-Of) -eq $A) -and ((Snapshot) -eq $BEFORE) }
+Check "the lock is left for the owner, never removed by the installer" { Test-Path -LiteralPath $LockFile }
+Check "launches the old commit, never claims success" { (Has "STUB launch at $A") -and (Lacks "Upgrade complete") -and (Lacks "installed!") }
+Show-LogOnFail $f0
+
 # -- 8. Detached (formerly pinned) install: fast-forwards onto main -----------
 Write-Host "--- detached (formerly pinned) install: fast-forwards onto main ---"
 New-Case 'detached'
