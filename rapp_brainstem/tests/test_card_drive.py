@@ -146,7 +146,7 @@ def test_eject_takes_out_exactly_what_the_card_put_in(client, drive):
     post(client, "/agents/import", card_file(), accept=ACCEPT)
     r = client.post("/drive/eject", json={"filename": NAME})
     assert r.get_json() == {"status": "ok", "ejected": True, "kept": False, "removed": [NAME], "stayed": [],
-                            "previous": [], "message": "Ejected Hello Card."}
+                            "still_in": [], "previous": [], "message": "Ejected Hello Card."}
     assert not (drive / NAME).exists() and client.get("/drive").get_json()["cards"] == []
 
 
@@ -753,7 +753,8 @@ def test_a_card_reinserted_after_an_edit_ejects_what_each_insertion_put_in(clien
     post(client, "/agents/import", card)
     (drive / "alpha_agent.py").write_bytes(alpha.replace(b"hello from a card", b"edited"))
     post(client, "/agents/import", card, accept=ACCEPT)                 # repair: alpha back, beta already here
-    assert client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()["removed"] == ["alpha_agent.py"]
+    r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
+    assert r["removed"] == ["alpha_agent.py"] and r["still_in"] == ["beta_agent.py"] and "beta_agent.py" in r["message"]
     assert [c["filename"] for c in client.get("/drive").get_json()["cards"]] == ["beta_agent.py"]
     assert client.post("/drive/eject", json={"filename": "beta_agent.py"}).get_json()["removed"] == ["beta_agent.py"]
     assert client.get("/drive").get_json()["cards"] == []
@@ -908,3 +909,29 @@ def test_a_drive_file_that_cant_be_written_never_turns_a_done_delete_or_eject_in
     monkeypatch.setattr(bs, "_drive_write", real)
     assert client.post("/drive/eject", json={"filename": NAME}).status_code == 200      # the stale entry heals
     assert client.get("/drive").get_json()["cards"] == []
+
+
+# ── Letter case: on a filesystem that ignores it, every record uses the name the file really has ──
+
+def _case_insensitive(path):
+    probe = path / "CaseProbe.tmp"
+    probe.write_text("x")
+    try:
+        return (path / "caseprobe.tmp").exists()
+    finally:
+        probe.unlink()
+
+
+def test_a_card_updates_an_agent_whose_name_differs_only_in_letter_case(client, drive, monkeypatch):
+    if not _case_insensitive(drive):
+        pytest.skip("this filesystem tells letter cases apart: they are two different files")
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    (drive / "hello_card_agent.py").write_bytes(AGENT.replace(b"hello from a card", b"mine"))
+    bs.load_agents()
+    card = card_file().replace(NAME.encode(), b"Hello_Card_agent.py")
+    r = post(client, "/agents/import", card, accept=ACCEPT)
+    assert r.get_json()["status"] == "ok", r.get_json()
+    assert sorted(p.name for p in drive.glob("*_agent.py") if p.name != "basic_agent.py") == ["hello_card_agent.py"]
+    assert [c["filename"] for c in client.get("/drive").get_json()["cards"]] == ["hello_card_agent.py"]
+    assert bs.load_agents()["HelloCard"].perform() == "hello from a card"
+    assert client.post("/drive/eject", json={"filename": "hello_card_agent.py"}).get_json()["removed"] == ["hello_card_agent.py"]

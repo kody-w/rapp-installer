@@ -1851,7 +1851,8 @@
       });
       const d = await r.json();
       if (!r.ok) alert(`Couldn't eject: ${d.error}`);
-      else if (d.kept || (d.previous && d.previous.length) || (d.removed && d.removed.length > 1)) alert(d.message);
+      else if (d.kept || (d.previous && d.previous.length) || (d.removed && d.removed.length > 1)
+               || (d.still_in && d.still_in.length)) alert(d.message);
       loadAgentsList();
     } catch (e) {
       alert('Eject failed: ' + e);

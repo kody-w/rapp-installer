@@ -3456,6 +3456,8 @@ def drive_eject():
                                              + (f"; already out: {', '.join(out)}." if out else ".")}), 409
                 out.append(fname)
             d.pop(fname, None)
+        # Never guessed, only said: agents an earlier insertion of a card with this same title put in.
+        still_in = sorted(n for n, x in d.items() if x.get("title") == e.get("title"))
         _drive_write_quietly(d)            # the files are right either way; a stale entry heals next eject
     try:
         load_agents()
@@ -3469,7 +3471,11 @@ def drive_eject():
     for fname, v in previous:
         message += (f" The version {fname} replaced is kept as agents/.past/{v['sha256']}.py; to bring it back, "
                     f"rename a copy to {fname} and drop it in.")
+    if still_in:
+        message += (f" Still in from an earlier insertion of {e.get('title') or name}: {', '.join(still_in)}."
+                    " Eject that too to take it out.")
     return jsonify({"status": "ok", "ejected": True, "kept": bool(stayed), "removed": out, "stayed": stayed,
+                    "still_in": still_in,
                     "previous": [f"{v['sha256']}.py" for _, v in previous], "message": message})
 
 
@@ -3519,7 +3525,26 @@ def _insert_card(data):
         return _insert_card_locked(c)
 
 
+def _on_disk_name(name):
+    """The exact spelling agents/<name> already has on disk, on filesystems that ignore letter case
+    (macOS, Windows): Weather_agent.py and weather_agent.py are then one file, and every record has to
+    use the name the file really has. On a case-sensitive filesystem they're different files: unchanged."""
+    try:
+        here = os.path.join(AGENTS_PATH, name)
+        for entry in os.listdir(AGENTS_PATH):
+            if (entry != name and entry.lower() == name.lower()
+                    and os.path.samefile(os.path.join(AGENTS_PATH, entry), here)):
+                return entry
+    except OSError:
+        pass
+    return name
+
+
 def _insert_card_locked(c):
+    c = dict(c, agents=[dict(a, filename=_on_disk_name(a["filename"])) for a in c["agents"]])
+    if len({a["filename"].lower() for a in c["agents"]}) != len(c["agents"]):
+        return jsonify({"error": f"{c['title']} carries two agent files whose names differ only in letter case, "
+                                 "so nothing was inserted."}), 400
     names = [a["filename"] for a in c["agents"]]
     snap = _agents_snapshot(names)
     done, notes = [], []
@@ -3617,6 +3642,7 @@ def agents_delete(filename):
     # all of them. It isn't a usable agent and the UI never lists it, so refuse.
     if safe_name.lower() == "basic_agent.py":
         return jsonify({"error": "basic_agent.py is the shared base class and cannot be deleted."}), 400
+    safe_name = _on_disk_name(safe_name)       # the name the file really has, so its records match
     filepath = os.path.join(AGENTS_PATH, safe_name)
     if os.path.exists(filepath):
         with _agents_write_lock:
@@ -3696,7 +3722,7 @@ def agents_import():
             return jsonify({"error": "Agent integrity check failed; the downloaded bytes do not match the RAR catalog."}), 400
 
     with _agents_write_lock:
-        body, code = _install_agent_payload(safe_name, payload)
+        body, code = _install_agent_payload(_on_disk_name(safe_name), payload)
     return jsonify(body), code
 
 
