@@ -587,7 +587,8 @@ class GrailReleaseAgent(BasicAgent):
         if failed and not broken:
             rec["refusals"].append("the update failed: " + next((s for s in rec["said"] if "failed" in s), "see the log"))
         if not healthy:
-            rec["refusals"].append(f"the test server never answered /health on port {port}")
+            rec["refusals"].append(f"the test server never answered /health on port {port}"
+                                   + (f" (the installer exited with code {proc.returncode})" if proc.returncode is not None else ""))
         rec["log"] = log_path
         return rec
 
@@ -595,7 +596,7 @@ class GrailReleaseAgent(BasicAgent):
                expect_version="", field_timeout=1500, port="", **_):
         if str(port).strip() and str(port).strip() == str(REAL_PORT):
             return False, f"Refused: the test server never runs on {REAL_PORT}, the owner's Brainstem"
-        installer = installer or os.path.join(repo, "install.sh")
+        installer = os.path.abspath(installer or os.path.join(repo, "install.sh"))   # it runs from the copy's dir
         if not os.path.isfile(installer):
             return False, f"field needs the installer to run: {installer} is not a file"
         scratch = scratch or os.path.join(tempfile.gettempdir(), "grail-field")
@@ -608,6 +609,10 @@ class GrailReleaseAgent(BasicAgent):
         for root in roots:
             rec = self._field_one(root, installer, scratch, self._real(root) in acks, allow_copy,
                                   expect_version, int(field_timeout))
+            if rec.get("log") and os.path.isfile(rec["log"]):      # the installer's own words outlive the copy
+                kept = rec["copy"].rstrip(os.sep) + ".install.log"
+                shutil.copyfile(rec["log"], kept)
+                rec["notes"].append(f"installer log: {kept}")
             if rec.get("copy") and os.path.isdir(rec["copy"]) and any(self._under(rec["copy"], t) for t in self._temp_roots()):
                 shutil.rmtree(rec["copy"], ignore_errors=True)   # only the copy this run made
             records.append({k: v for k, v in rec.items() if k != "log"})

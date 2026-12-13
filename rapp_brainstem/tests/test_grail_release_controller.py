@@ -247,7 +247,17 @@ def test_field_an_install_following_rapp_installer_behind_takes_the_update_truth
     assert rec["origin"] == "kody-w/rapp-installer" and rec["after_version"] == "0.6.21" and rec["refusals"] == []
     assert rec["after_head"] != rec["before_head"] == real_before
     assert head(inst) == real_before, "the real install is only ever read"
-    assert not os.listdir(tmp_path / "scratch"), "the copy is removed afterwards"
+    left = os.listdir(tmp_path / "scratch")
+    assert len(left) == 1 and left[0].endswith(".install.log"), "the copy is removed; only the installer's log is kept"
+    assert "Upgrade complete: v0.6.21" in (tmp_path / "scratch" / left[0]).read_text()
+
+
+def test_field_runs_an_installer_given_by_a_relative_path(repo, tmp_path, stub, monkeypatch):
+    monkeypatch.setenv("STUB_MODE", "honest")
+    monkeypatch.chdir(os.path.dirname(stub))
+    inst = make_install(tmp_path, "home6")
+    ok, detail, _ = field(agent(), repo, tmp_path, os.path.basename(stub), [inst])
+    assert ok, detail
 
 
 def test_field_an_install_following_another_origin_is_refused_unless_acknowledged(repo, tmp_path, stub, monkeypatch):
