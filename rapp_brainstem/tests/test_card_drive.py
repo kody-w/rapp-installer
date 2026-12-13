@@ -117,34 +117,12 @@ def test_an_update_keeps_the_old_version_without_running_it(client, drive, monke
     assert agents["HelloCard"].to_tool()["function"]["description"] == "Says hello from a card."
 
 
-def test_eject_after_two_updates_brings_each_version_back_in_turn(client, drive, monkeypatch):
-    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    v1, v2 = (AGENT.replace(b"hello from a card", b"hello " + w) for w in (b"one", b"two"))
-    (drive / NAME).write_bytes(v1)
-    post(client, "/agents/import", card_file(v2))
-    post(client, "/agents/import", card_file())
-    assert client.post("/drive/eject", json={"filename": NAME}).get_json()["restored"] is True
-    assert (drive / NAME).read_bytes() == v2 and bs.load_agents()["HelloCard"].perform() == "hello two"
-    assert client.post("/drive/eject", json={"filename": NAME}).get_json()["restored"] is True
-    assert (drive / NAME).read_bytes() == v1 and set(bs.load_agents()) == {"HelloCard"}
-
-
 def test_the_reviewed_list_is_used_offline_once_fetched(monkeypatch):
     monkeypatch.setattr(bs, "_rar_reviewed_cache", {"at": 0.0, "shas": {"abc"}})
     def offline(*a, **k):
         raise bs.requests.ConnectionError("offline")
     monkeypatch.setattr(bs.requests, "get", offline)
     assert bs.card_reviewed("abc") is True and bs.card_reviewed("def") is False
-
-
-def test_eject_brings_the_version_before_back(client, drive, monkeypatch):
-    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    old = AGENT.replace(b"hello from a card", b"hello from the old card")
-    (drive / NAME).write_bytes(old)
-    post(client, "/agents/import", card_file())
-    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
-    assert r["restored"] is True and (drive / NAME).read_bytes() == old
-    assert "HelloCard_v1" not in bs.load_agents()
 
 
 @pytest.mark.parametrize("bad", [
@@ -167,7 +145,7 @@ def test_eject_takes_out_exactly_what_the_card_put_in(client, drive):
     sha = hashlib.sha256(AGENT).hexdigest()
     post(client, "/agents/import", card_file(), accept=ACCEPT)
     r = client.post("/drive/eject", json={"filename": NAME})
-    assert r.get_json() == {"status": "ok", "ejected": True, "kept": False, "restored": False, "message": "Ejected Hello Card."}
+    assert r.get_json() == {"status": "ok", "ejected": True, "kept": False, "previous": None, "message": "Ejected Hello Card."}
     assert not (drive / NAME).exists() and client.get("/drive").get_json()["cards"] == []
 
 
@@ -382,15 +360,6 @@ def test_card_files_with_wrapped_base64_still_read():
 
 # ── Found by the second review; each reproduced before it was fixed ──
 
-def test_an_old_file_that_never_loaded_is_kept_and_eject_says_where(client, drive, monkeypatch):
-    monkeypatch.setattr(bs, "_auto_install", lambda p: False)
-    mine = AGENT.replace(b"super().__init__", b"import os; os.environ['NEEDED_KEY_X']\n        super().__init__")
-    (drive / NAME).write_bytes(mine)
-    assert post(client, "/agents/import", card_file(), accept=ACCEPT).get_json()["status"] == "ok"
-    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
-    assert r["restored"] is False and not (drive / NAME).exists() and kept(drive, mine)   # your bytes: kept, not lost
-    assert hashlib.sha256(mine).hexdigest() in r["message"]
-
 
 def test_a_failed_insert_never_touches_files_it_did_not_make(client, drive, monkeypatch):
     real = bs._install_agent_payload
@@ -433,10 +402,11 @@ def test_a_version_number_is_never_used_twice_and_each_records_what_replaced_it(
     v0 = AGENT.replace(b"hello from a card", b"v0")
     (drive / NAME).write_bytes(v0)
     post(client, "/agents/import", card_file())                       # v0 kept as v1
-    client.post("/drive/eject", json={"filename": NAME})               # v0 back
+    client.post("/drive/eject", json={"filename": NAME})               # the card's agent out
+    drop_py(client, v0)                                                # v0 dropped back, by hand
     post(client, "/agents/import", card_file())                       # kept again: a new number, not v1 again
     h = history(drive)
-    assert [(e["event"], e["version"]) for e in h] == [("kept", 1), ("restored", 1), ("kept", 2)]
+    assert [(e["event"], e.get("version")) for e in h] == [("kept", 1), ("ejected", None), ("kept", 2)]
     assert h[2]["replaced_by"] == hashlib.sha256(AGENT).hexdigest() and h[2]["how"] == "card"
     assert kept(drive, v0)
 
@@ -498,16 +468,6 @@ def test_past_versions_are_not_files_you_can_delete_and_numbers_still_never_repe
     assert [e["version"] for e in history(drive) if e["event"] == "kept"] == [1, 2]
 
 
-def test_eject_never_brings_back_an_agent_you_deleted_before_the_card(client, drive, monkeypatch):
-    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"deleted"))
-    bs.load_agents()
-    client.delete(f"/agents/{NAME}")
-    post(client, "/agents/import", card_file())
-    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
-    assert r["restored"] is False and not (drive / NAME).exists() and "HelloCard" not in bs.load_agents()
-
-
 # ── Found by the fourth review; each reproduced before it was fixed ──
 
 def test_replaced_code_never_runs_again_and_eject_takes_the_card_out(client, drive, monkeypatch):
@@ -520,17 +480,6 @@ def test_replaced_code_never_runs_again_and_eject_takes_the_card_out(client, dri
     marker.unlink(missing_ok=True)
     agents = bs.load_agents()
     assert set(agents) == {"HelloCard"} and agents["HelloCard"].perform() == "my own fix" and not marker.exists()
-
-
-def test_eject_restores_only_what_this_insertion_replaced(client, drive, monkeypatch):
-    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    x = AGENT.replace(b"hello from a card", b"X")
-    (drive / NAME).write_bytes(x)
-    post(client, "/agents/import", card_file())                        # X kept as v1
-    client.delete(f"/agents/{NAME}")
-    post(client, "/agents/import", card_file())                        # replaced nothing this time
-    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
-    assert r["restored"] is False and not (drive / NAME).exists()
 
 
 def test_a_torn_history_line_never_swallows_the_next_one(client, drive):
@@ -592,17 +541,6 @@ def test_eject_keeps_the_cards_bytes_and_says_so_in_the_history(client, drive):
     assert kept(drive, AGENT) and history(drive)[-1]["event"] == "ejected"
 
 
-def test_eject_never_knocks_out_an_agent_you_chose_since(client, drive, monkeypatch):
-    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    (drive / NAME).write_bytes(AGENT)                                   # tool HelloCard
-    post(client, "/agents/import", card_file(AGENT.replace(b'"HelloCard"', b'"HelloPro"')))
-    assert drop_py(client, AGENT.replace(b"hello from a card", b"classic"), name="zz_classic_agent.py").get_json()["status"] == "ok"
-    r = client.post("/drive/eject", json={"filename": NAME})
-    assert r.status_code == 409 and "Nothing was changed" in r.get_json()["error"]
-    agents = bs.load_agents()
-    assert agents["HelloCard"].perform() == "classic" and "HelloPro" in agents and not bs._quarantine_snapshot()
-
-
 def test_a_bad_byte_in_the_history_is_skipped_like_any_damaged_line(client, drive):
     (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"a"))
     drop_py(client, AGENT.replace(b"hello from a card", b"b"))
@@ -652,33 +590,6 @@ def test_a_chat_never_sees_half_of_a_card_that_is_put_back(client, drive, monkey
 
 # ── Found by the sixth review; each reproduced before it was fixed ──
 
-def _clash_setup(client, drive, monkeypatch, other):
-    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    (drive / NAME).write_bytes(AGENT)                                   # tool HelloCard
-    bs.load_agents()
-    post(client, "/agents/import", card_file(AGENT.replace(b'"HelloCard"', b'"HelloPro"')))
-    drop_py(client, AGENT.replace(b"hello from a card", b"classic"), name=other)
-
-
-@pytest.mark.parametrize("other", ["aa_classic_agent.py", "zz_classic_agent.py"])
-def test_eject_names_the_agent_that_now_holds_the_name_and_runs_nothing(client, drive, monkeypatch, other):
-    _clash_setup(client, drive, monkeypatch, other)
-    r = client.post("/drive/eject", json={"filename": NAME})
-    assert r.status_code == 409 and f"HelloCard is now used by {other}" in r.get_json()["error"]
-    assert b"HelloPro" in (drive / NAME).read_bytes()
-
-
-def test_an_old_duplicate_you_already_had_never_blocks_eject(client, drive, monkeypatch):
-    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    (drive / "alpha_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Notes"))
-    (drive / "beta_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Notes"))   # a duplicate, quarantined
-    (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"old"))
-    bs.load_agents()
-    post(client, "/agents/import", card_file())
-    client.get("/agents")                                                 # the agents panel opens
-    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
-    assert r["restored"] is True and b'"old"' in (drive / NAME).read_bytes()
-
 
 def test_a_card_saved_with_windows_line_endings_is_the_same_card():
     from pathlib import Path
@@ -705,47 +616,43 @@ def test_a_card_whose_agent_was_written_on_windows_still_reads(client, drive):
     assert bs.read_card_file(as_git_does)["agents"][0]["agent"] == crlf
 
 
-def test_a_version_that_never_answered_never_comes_back_over_an_agent_you_chose(client, drive, monkeypatch):
-    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    notes = AGENT.replace(b"HelloCard", b"Notes")
-    (drive / "alpha_agent.py").write_bytes(notes)
-    (drive / "mid_agent.py").write_bytes(notes.replace(b"hello from a card", b"mid"))   # quarantined duplicate
-    bs.load_agents()
-    card = card_file(AGENT.replace(b"HelloCard", b"Mid")).replace(b"hello_card_agent.py", b"mid_agent.py")
-    assert post(client, "/agents/import", card).get_json()["status"] == "ok"
-    client.delete("/agents/alpha_agent.py")
-    drop_py(client, notes.replace(b"hello from a card", b"zulu"), name="zulu_agent.py")
-    r = client.post("/drive/eject", json={"filename": "mid_agent.py"}).get_json()
-    assert r["restored"] is False and "wasn't fully answering" in r["message"]
-    assert bs.load_agents()["Notes"].perform() == "zulu" and not bs._quarantine_snapshot()
-
-
-def test_a_name_that_only_appears_in_an_agents_data_never_blocks_eject(client, drive, monkeypatch):
-    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    (drive / "weather_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Weather"))
-    planner = AGENT.replace(b"HelloCard", b"Planner").replace(b"def perform", b'TOOLS = [{"name": "Weather"}]\n\n    def perform')
-    (drive / NAME).write_bytes(planner)
-    bs.load_agents()
-    post(client, "/agents/import", card_file())
-    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
-    assert r["restored"] is True and set(bs.load_agents()) >= {"Weather", "Planner"}
-
 # ── Found by the ninth review; reproduced before it was fixed ──
 
-def test_a_file_that_only_partly_answered_never_comes_back_over_an_agent_you_chose(client, drive, monkeypatch):
+
+# ── Eject takes out exactly what the card put in, and puts nothing back by itself ──
+
+def test_eject_names_the_version_it_replaced_and_leaves_every_other_agent_alone(client, drive, monkeypatch):
     monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
-    notes = AGENT.replace(b"HelloCard", b"Notes")
-    (drive / "alpha_agent.py").write_bytes(notes)
-    two = (notes.replace(b"hello from a card", b"mid-old notes")
-           + b"\n\nclass MidToolAgent(NotesAgent):\n    def __init__(self):\n        super().__init__()\n"
-             b"        self.name = 'MidTool'\n        self.metadata = dict(self.metadata, name='MidTool')\n")
-    (drive / "mid_agent.py").write_bytes(two)                          # MidTool answers, its Notes is a duplicate
-    agents = bs.load_agents()
-    assert "MidTool" in agents and agents["Notes"].perform() == "hello from a card"
-    card = card_file(AGENT.replace(b"HelloCard", b"Mid")).replace(b"hello_card_agent.py", b"mid_agent.py")
-    assert post(client, "/agents/import", card).get_json()["status"] == "ok"
-    client.delete("/agents/alpha_agent.py")
-    drop_py(client, notes.replace(b"hello from a card", b"zulu"), name="zulu_agent.py")
-    r = client.post("/drive/eject", json={"filename": "mid_agent.py"}).get_json()
-    assert r["restored"] is False and "wasn't fully answering" in r["message"]
-    assert bs.load_agents()["Notes"].perform() == "zulu" and not bs._quarantine_snapshot()
+    old = AGENT.replace(b"hello from a card", b"old")
+    (drive / NAME).write_bytes(old)
+    (drive / "weather_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Weather"))
+    before = bs.load_agents()
+    post(client, "/agents/import", card_file())
+    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
+    sha_old = hashlib.sha256(old).hexdigest()
+    assert r["previous"] == sha_old + ".py" and f"agents/.past/{sha_old}.py" in r["message"]
+    assert not (drive / NAME).exists() and kept(drive, old) and kept(drive, AGENT)
+    assert set(bs.load_agents()) == set(before) - {"HelloCard"} and not bs._quarantine_snapshot()
+    assert drop_py(client, (drive / ".past" / r["previous"]).read_bytes()).get_json()["status"] == "ok"   # back by hand
+    assert bs.load_agents()["HelloCard"].perform() == "old"
+
+
+def test_eject_never_mentions_a_version_the_card_did_not_replace(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"X"))
+    post(client, "/agents/import", card_file())                        # X kept as v1
+    client.post("/drive/eject", json={"filename": NAME})
+    post(client, "/agents/import", card_file())                        # replaced nothing this time
+    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
+    assert r["previous"] is None and r["message"] == "Ejected Hello Card."
+
+
+def test_eject_never_runs_kept_code(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    marker = drive / "ran.txt"
+    old = AGENT.replace(b"super().__init__", b"open(%r, 'a').write('x')\n        super().__init__" % str(marker).encode())
+    (drive / NAME).write_bytes(old)
+    post(client, "/agents/import", card_file())
+    marker.unlink(missing_ok=True)
+    client.post("/drive/eject", json={"filename": NAME})
+    assert not marker.exists()

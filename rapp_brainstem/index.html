@@ -1844,14 +1844,14 @@
   }
 
   async function ejectCard(filename) {
-    if (!confirm(`Eject the card that put in ${filename}? If it replaced a version, that version comes back; its own copy is kept in agents/.past/.`)) return;
+    if (!confirm(`Eject the card that put in ${filename}? Its agent is taken out; its copy, and any version it replaced, stay kept in agents/.past/.`)) return;
     try {
       const r = await fetch(`${API}/drive/eject`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename })
       });
       const d = await r.json();
       if (!r.ok) alert(`Couldn't eject: ${d.error}`);
-      else if (d.kept) alert(d.message);
+      else if (d.kept || d.previous) alert(d.message);
       loadAgentsList();
     } catch (e) {
       alert('Eject failed: ' + e);
