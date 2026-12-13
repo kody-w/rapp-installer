@@ -1818,8 +1818,8 @@ def _load_agent_from_file(filepath):
                 continue  # retry after a successful install
             print(f"[brainstem] Failed to load {filepath}: {e}")
             break
-        except Exception as e:
-            print(f"[brainstem] Failed to load {filepath}: {e}")
+        except (Exception, SystemExit) as e:          # sys.exit() at import is a failed load, not a dead server
+            print(f"[brainstem] Failed to load {filepath}: {e!r}")
             break
     return agents
 
@@ -3256,9 +3256,13 @@ def _read_card_file(data):
     return {"title": title, "seed": str(card.get("seed") or "")[:40], "agents": agents, "skipped": skipped}
 
 
+_RAR_REVIEWED_TIERS = ("verified", "official")
+
+
 def card_reviewed(sha):
-    """True when RAR reviewed this exact agent (its sha256 is in the pinned RAR registry), False when
-    not, None when that can't be checked right now (offline). Checked once an hour at most."""
+    """True when RAR reviewed this exact agent (its sha256 is in the pinned RAR registry at a reviewed tier,
+    verified or official; RAR's community tier is listed but not reviewed), False when not, None when that
+    can't be checked right now (offline). Checked once an hour at most."""
     now = time.time()
     recently_failed = now - _rar_reviewed_cache.get("failed_at", 0.0) < 60   # don't wait on RAR again so soon
     if (_rar_reviewed_cache["shas"] is None or now - _rar_reviewed_cache["at"] > 3600) and not recently_failed:
@@ -3266,7 +3270,8 @@ def card_reviewed(sha):
             r = requests.get(f"https://raw.githubusercontent.com/kody-w/RAR/{RAR_REVISION}/registry.json", timeout=6)
             r.raise_for_status()
             _rar_reviewed_cache.update(at=now, shas={a.get("_sha256") for a in r.json().get("agents", [])
-                                                     if isinstance(a, dict) and a.get("_sha256")})
+                                                     if isinstance(a, dict) and a.get("_sha256")
+                                                     and a.get("quality_tier") in _RAR_REVIEWED_TIERS})
         except Exception:
             _rar_reviewed_cache["failed_at"] = now
             if _rar_reviewed_cache["shas"] is None:
@@ -3284,7 +3289,7 @@ def _drive_read():
     try:
         with open(_drive_path(), encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        return {k: v for k, v in d.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -3381,52 +3386,58 @@ def drive_list():
 @app.route("/drive/eject", methods=["POST"])
 @_require_secret
 def drive_eject():
-    """Take a card out: exactly what it put in goes, unless it was changed after it went in (then it stays).
-    Nothing is put back automatically: the card's bytes and the version it replaced both stay kept in
-    agents/.past/, and the answer names the replaced one so it can be dropped back like any .py file."""
+    """Take a card out: every agent file that inserting it put in goes, unless that file was changed after
+    it went in (then it stays). Nothing is put back automatically: the card's bytes and the versions it
+    replaced stay kept in agents/.past/, and the answer names the replaced ones so they can be dropped back."""
     import werkzeug.utils
     body = request.get_json(silent=True)
     name = werkzeug.utils.secure_filename(str((body if isinstance(body, dict) else {}).get("filename") or ""))
-    previous = None
+    out, stayed, previous = [], [], []
     with _agents_write_lock, _drive_lock:
         d = _drive_read()
         e = d.get(name)
-        if not isinstance(e, dict):
+        if not e:
             return jsonify({"error": "That card isn't in the drive."}), 404
-        path = os.path.join(AGENTS_PATH, name)
-        sha = _file_sha(path)
-        kept = sha is not None and sha != e.get("sha256")
-        if sha is not None and not kept:
-            with open(path, "rb") as fh:
-                card_bytes = fh.read()
-            try:
-                _store_past_bytes(card_bytes)    # the card's bytes are kept too: eject loses nothing
-            except OSError as err:
-                return jsonify({"error": f"Couldn't keep {name} in agents/.past/ ({err}), so nothing was ejected."}), 409
-            os.remove(path)
-            prior = [v for k, v in _kept_versions(name) if k == e.get("replaced")
-                     and os.path.exists(_past_bytes_path(v["sha256"]))]
-            previous = prior[-1] if prior else None
-            _versions_append({"event": "ejected", "agent": name, "sha256": sha,
-                              "at": datetime.now(timezone.utc).isoformat(),
-                              "previous_version": previous["version"] if previous else None})
-        d.pop(name, None)
+        group = sorted(n for n, x in d.items() if e.get("insertion") and x.get("insertion") == e["insertion"]) or [name]
+        for fname in group:
+            x = d[fname]
+            path = os.path.join(AGENTS_PATH, fname)
+            sha = _file_sha(path)
+            if sha is not None and sha != x.get("sha256"):
+                stayed.append(fname)           # changed after it went in: it's yours now
+                continue
+            if sha is not None:
+                with open(path, "rb") as fh:
+                    card_bytes = fh.read()
+                try:
+                    _store_past_bytes(card_bytes)   # the card's bytes are kept too: eject loses nothing
+                except OSError as err:
+                    _drive_write(d)
+                    return jsonify({"error": f"Couldn't keep {fname} in agents/.past/ ({err}), so it wasn't ejected"
+                                             + (f"; already out: {', '.join(out)}." if out else ".")}), 409
+                os.remove(path)
+                prior = [v for k, v in _kept_versions(fname) if k == x.get("replaced")
+                         and os.path.exists(_past_bytes_path(v["sha256"]))]
+                if prior:
+                    previous.append((fname, prior[-1]))
+                _versions_append({"event": "ejected", "agent": fname, "sha256": sha,
+                                  "at": datetime.now(timezone.utc).isoformat(),
+                                  "previous_version": prior[-1]["version"] if prior else None})
+                out.append(fname)
+            d.pop(fname, None)
         _drive_write(d)
     try:
         load_agents()
     except Exception:
         pass
-    title = e.get("title") or name
-    if kept:
-        return jsonify({"status": "ok", "ejected": True, "kept": True,
-                        "message": f"Ejected {title}. {name} was changed after it went in, so it stays."})
-    note = ""
-    if previous:
-        note = (f" The version it replaced is kept as agents/.past/{previous['sha256']}.py; to bring it back, "
-                f"rename a copy to {name} and drop it in.")
-    return jsonify({"status": "ok", "ejected": True, "kept": False,
-                    "previous": f"{previous['sha256']}.py" if previous else None,
-                    "message": f"Ejected {title}." + note})
+    message = f"Ejected {e.get('title') or name}."
+    if stayed:
+        message += f" Changed after it went in, so it stays: {', '.join(stayed)}."
+    for fname, v in previous:
+        message += (f" The version {fname} replaced is kept as agents/.past/{v['sha256']}.py; to bring it back, "
+                    f"rename a copy to {fname} and drop it in.")
+    return jsonify({"status": "ok", "ejected": True, "kept": bool(stayed), "removed": out, "stayed": stayed,
+                    "previous": [f"{v['sha256']}.py" for _, v in previous], "message": message})
 
 
 def _agents_snapshot(names):
@@ -3491,7 +3502,7 @@ def _insert_card_locked(c):
             note = body["message"].split("successfully.", 1)[-1].strip()
             if note:
                 notes.append(note)
-    except Exception as e:
+    except (Exception, SystemExit) as e:
         _agents_restore(snap, names)
         try:
             load_agents()
@@ -3499,6 +3510,7 @@ def _insert_card_locked(c):
             pass
         return jsonify({"error": f"{c['title']} couldn't be inserted ({e}). None of its agents were installed; "
                                  "your agent files are back as they were."}), 400
+    insertion = uuid.uuid4().hex                    # every agent this insertion records: ejected together
     with _drive_lock:
         d = _drive_read()
         for a, row in zip(c["agents"], done):
@@ -3506,7 +3518,7 @@ def _insert_card_locked(c):
                 d[a["filename"]] = {"title": c["title"], "seed": c["seed"], "sha256": a["sha256"], "reviewed": row["reviewed"],
                                     "inserted_at": datetime.now(timezone.utc).isoformat(),
                                     "plays": (d.get(a["filename"]) or {}).get("plays", 0) if not row["put_in"] else 0,
-                                    "agents": row["agents"],
+                                    "agents": row["agents"], "insertion": insertion,
                                     "replaced": row["replaced"] if row["put_in"] else d[a["filename"]].get("replaced")}
             # an agent that was already here, exactly, stays yours: the card didn't put it in, so eject won't take it
         _drive_write(d)
@@ -3573,10 +3585,12 @@ def agents_delete(filename):
     filepath = os.path.join(AGENTS_PATH, safe_name)
     if os.path.exists(filepath):
         with _agents_write_lock:
-            # Its bytes are kept as a version, so a delete can always be undone; its past version stops
-            # answering with it (it answers only beside an agent file); the history stays.
-            with open(filepath, "rb") as fh:
-                gone = fh.read()
+            # Its bytes are kept as a version, so a delete can always be undone; the history stays.
+            try:
+                with open(filepath, "rb") as fh:
+                    gone = fh.read()
+            except FileNotFoundError:          # removed while this waited (an eject or another delete)
+                return jsonify({"error": "Agent not found"}), 404
             names = sorted(n for n, f in _AGENT_FILES.items()
                            if os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(filepath)))
             if _LOADED_SHA.get(filepath) != hashlib.sha256(gone).hexdigest():

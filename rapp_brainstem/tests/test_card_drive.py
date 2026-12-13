@@ -145,7 +145,8 @@ def test_eject_takes_out_exactly_what_the_card_put_in(client, drive):
     sha = hashlib.sha256(AGENT).hexdigest()
     post(client, "/agents/import", card_file(), accept=ACCEPT)
     r = client.post("/drive/eject", json={"filename": NAME})
-    assert r.get_json() == {"status": "ok", "ejected": True, "kept": False, "previous": None, "message": "Ejected Hello Card."}
+    assert r.get_json() == {"status": "ok", "ejected": True, "kept": False, "removed": [NAME], "stayed": [],
+                            "previous": [], "message": "Ejected Hello Card."}
     assert not (drive / NAME).exists() and client.get("/drive").get_json()["cards"] == []
 
 
@@ -188,11 +189,13 @@ def test_reviewed_reads_the_pinned_rar_registry_and_says_none_offline(monkeypatc
             pass
 
         def json(self):
-            return {"agents": [{"_sha256": "a" * 64}]}
+            return {"agents": [{"_sha256": "a" * 64, "quality_tier": "verified"},
+                               {"_sha256": "c" * 64, "quality_tier": "community"}]}
     seen = []
     monkeypatch.setattr(bs.requests, "get", lambda url, timeout: (seen.append(url), R())[1])
     monkeypatch.setitem(bs._rar_reviewed_cache, "shas", None)
     assert bs.card_reviewed("a" * 64) is True and bs.card_reviewed("b" * 64) is False
+    assert bs.card_reviewed("c" * 64) is False                       # RAR's community tier: listed, not reviewed
     assert seen == [f"https://raw.githubusercontent.com/kody-w/RAR/{bs.RAR_REVISION}/registry.json"]
     monkeypatch.setitem(bs._rar_reviewed_cache, "shas", None)
     monkeypatch.setattr(bs.requests, "get", lambda url, timeout: (_ for _ in ()).throw(OSError("offline")))
@@ -630,10 +633,10 @@ def test_eject_names_the_version_it_replaced_and_leaves_every_other_agent_alone(
     post(client, "/agents/import", card_file())
     r = client.post("/drive/eject", json={"filename": NAME}).get_json()
     sha_old = hashlib.sha256(old).hexdigest()
-    assert r["previous"] == sha_old + ".py" and f"agents/.past/{sha_old}.py" in r["message"]
+    assert r["previous"] == [sha_old + ".py"] and f"agents/.past/{sha_old}.py" in r["message"]
     assert not (drive / NAME).exists() and kept(drive, old) and kept(drive, AGENT)
     assert set(bs.load_agents()) == set(before) - {"HelloCard"} and not bs._quarantine_snapshot()
-    assert drop_py(client, (drive / ".past" / r["previous"]).read_bytes()).get_json()["status"] == "ok"   # back by hand
+    assert drop_py(client, (drive / ".past" / r["previous"][0]).read_bytes()).get_json()["status"] == "ok"   # back by hand
     assert bs.load_agents()["HelloCard"].perform() == "old"
 
 
@@ -644,7 +647,7 @@ def test_eject_never_mentions_a_version_the_card_did_not_replace(client, drive, 
     client.post("/drive/eject", json={"filename": NAME})
     post(client, "/agents/import", card_file())                        # replaced nothing this time
     r = client.post("/drive/eject", json={"filename": NAME}).get_json()
-    assert r["previous"] is None and r["message"] == "Ejected Hello Card."
+    assert r["previous"] == [] and r["message"] == "Ejected Hello Card."
 
 
 def test_eject_never_runs_kept_code(client, drive, monkeypatch):
@@ -656,3 +659,56 @@ def test_eject_never_runs_kept_code(client, drive, monkeypatch):
     marker.unlink(missing_ok=True)
     client.post("/drive/eject", json={"filename": NAME})
     assert not marker.exists()
+
+
+# ── Found by the eleventh review; each reproduced before it was fixed ──
+
+def _two_agent_card(first, second, title="Two"):
+    rows = [("alpha_agent.py", first), ("beta_agent.py", second)]
+    card = {"title": title, "seed": "7", "files": {"agents/" + n: hashlib.sha256(b).hexdigest() for n, b in rows}}
+    manifest = {"parts": [{"kind": "agent", "files": [{"path": n}]} for n, _ in rows]}
+    return ('<section id="rar-card-text">' + "".join(shown("agents/" + n, b, False) for n, b in rows) + "</section>"
+            + '<script type="application/json" id="rar-card">' + json.dumps(card) + "</script>"
+            '<script type="application/json" id="rapp-html-manifest">' + json.dumps(manifest) + "</script>"
+            + "".join(f'<script type="application/octet-stream" id="rapp-html-file-{i}-0">' + base64.b64encode(b).decode()
+                      + "</script>" for i, (_, b) in enumerate(rows))).encode()
+
+
+def test_ejecting_a_card_takes_out_every_agent_it_put_in(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    alpha = AGENT.replace(b"HelloCard", b"Alpha")
+    beta = AGENT.replace(b"HelloCard", b"Beta")
+    assert post(client, "/agents/import", _two_agent_card(alpha, beta)).get_json()["status"] == "ok"
+    r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
+    assert sorted(r["removed"]) == ["alpha_agent.py", "beta_agent.py"]
+    assert not {"Alpha", "Beta"} & set(bs.load_agents()) and client.get("/drive").get_json()["cards"] == []
+
+
+def test_an_agent_that_calls_sys_exit_while_loading_never_breaks_all_or_nothing(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    (drive / "alpha_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Alpha").replace(b"hello from a card", b"mine"))
+    alpha = AGENT.replace(b"HelloCard", b"Alpha")
+    beta = AGENT.replace(b"HelloCard", b"Beta").replace(b"from agents.basic_agent", b"import sys; sys.exit(2)\nfrom agents.basic_agent")
+    r = post(client, "/agents/import", _two_agent_card(alpha, beta))
+    assert r.status_code == 400 and "back as they were" in r.get_json()["error"]
+    assert b"mine" in (drive / "alpha_agent.py").read_bytes() and not (drive / "beta_agent.py").exists()
+    assert bs.load_agents()["Alpha"].perform() == "mine"
+
+
+def test_a_delete_that_finds_the_file_already_gone_is_a_404(client, drive, monkeypatch):
+    (drive / NAME).write_bytes(AGENT)
+    real = bs._agents_write_lock
+    class Gone:
+        def __enter__(self):
+            (drive / NAME).unlink()                                         # removed while this waited for the lock
+            return real.__enter__()
+        def __exit__(self, *a):
+            return real.__exit__(*a)
+    monkeypatch.setattr(bs, "_agents_write_lock", Gone())
+    assert client.delete(f"/agents/{NAME}").status_code == 404
+
+
+def test_a_damaged_drive_entry_is_ignored(client, drive):
+    (drive / ".drive.json").write_text(json.dumps({NAME: "not a record", "x_agent.py": 5}))
+    assert post(client, "/agents/import", card_file(), accept=ACCEPT).get_json()["status"] == "ok"
+    assert [c["title"] for c in client.get("/drive").get_json()["cards"]] == ["Hello Card"]
