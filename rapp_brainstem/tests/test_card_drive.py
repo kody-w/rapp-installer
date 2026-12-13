@@ -691,3 +691,29 @@ def test_a_file_that_never_answered_is_recorded_as_not_working(client, drive):
     bs.load_agents()
     drop_py(client, AGENT.replace(b"HelloCard", b"Beta"), name="beta_agent.py")
     assert [(e["agent"], e["worked"]) for e in history(drive)] == [("beta_agent.py", False)]
+
+
+# ── Found by the seventh review; each reproduced before it was fixed ──
+
+def test_a_card_whose_agent_was_written_on_windows_still_reads(client, drive):
+    crlf = AGENT.replace(b"\n", b"\r\n")
+    got = bs.read_card_file(card_file(crlf))
+    assert got["agents"][0]["agent"] == crlf                             # installed byte for byte, as fingerprinted
+    import re
+    as_git_does = re.sub(rb"(?<!\r)\n", b"\r\n", card_file(crlf))     # git turns only bare line feeds into CRLF
+    assert bs.read_card_file(as_git_does)["agents"][0]["agent"] == crlf
+
+
+def test_eject_sees_a_clash_even_for_a_version_that_never_answered(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    notes = AGENT.replace(b"HelloCard", b"Notes")
+    (drive / "alpha_agent.py").write_bytes(notes)
+    (drive / "mid_agent.py").write_bytes(notes.replace(b"hello from a card", b"mid"))   # quarantined duplicate
+    bs.load_agents()
+    card = card_file(AGENT.replace(b"HelloCard", b"Mid")).replace(b"hello_card_agent.py", b"mid_agent.py")
+    assert post(client, "/agents/import", card).get_json()["status"] == "ok"
+    client.delete("/agents/alpha_agent.py")
+    drop_py(client, notes.replace(b"hello from a card", b"zulu"), name="zulu_agent.py")
+    r = client.post("/drive/eject", json={"filename": "mid_agent.py"})
+    assert r.status_code == 409 and "Notes is now used by zulu_agent.py" in r.get_json()["error"]
+    assert bs.load_agents()["Notes"].perform() == "zulu"
