@@ -3246,8 +3246,8 @@ def _read_card_file(data):
             raise ValueError(f"{title}: {name} isn't text.")
         if text.count(opener) != 1 or shown not in section:
             raise ValueError(f"{title}: the code it shows for {name} isn't the code it runs, so nothing was inserted.")
-        if not re.fullmatch(r"[A-Za-z0-9_]+_agent\.py", name) or name.lower() == "basic_agent.py":
-            skipped.append(name)          # it rides in the card (a helper script), but it isn't an agent
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_]*_agent\.py", name) or name.lower() == "basic_agent.py":
+            skipped.append(name)          # (a name starting with _ couldn't be listed, ejected or deleted)          # it rides in the card (a helper script), but it isn't an agent
             continue
         agents.append({"filename": name, "sha256": sha, "agent": octets, "needs": _agent_needs(octets)})
     if not agents:
@@ -3294,7 +3294,7 @@ def _drive_read():
             return {}
         out = {}
         for k, v in d.items():               # a damaged or hand-edited entry is ignored, never acted on
-            if (isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_]+_agent\.py", k) and isinstance(v, dict)
+            if (isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_]*_agent\.py", k) and isinstance(v, dict)
                     and isinstance(v.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", v["sha256"])):
                 if not isinstance(v.get("agents"), list):
                     v = dict(v, agents=[])
@@ -3497,11 +3497,8 @@ def _agents_snapshot(names):
 
 
 def _agents_restore(snap, names):
-    for e in _versions_log()[snap.pop("log"):]:    # versions this insert kept are current again
-        if e.get("event") == "kept":
-            _versions_append({"event": "restored", "agent": e["agent"], "version": e["version"],
-                              "at": datetime.now(timezone.utc).isoformat(), "why": "insert failed"})
-    for path, octets in snap.items():
+    log_at = snap.pop("log")
+    for path, octets in snap.items():          # the files first: putting them back must not wait on the history
         if octets is None:
             if os.path.exists(path):
                 os.remove(path)                # made by this insert
@@ -3510,6 +3507,13 @@ def _agents_restore(snap, names):
                 same = fh.read() == octets if os.path.exists(path) else False
             if not same:
                 _atomic_write_bytes(path, octets)
+    try:
+        for e in _versions_log()[log_at:]:         # versions this insert kept are current again
+            if e.get("event") == "kept":
+                _versions_append({"event": "restored", "agent": e["agent"], "version": e["version"],
+                                  "at": datetime.now(timezone.utc).isoformat(), "why": "insert failed"})
+    except OSError:
+        pass                                   # the files are back; a "kept" line without "restored" is only history
 
 
 def _insert_card(data):
@@ -3525,13 +3529,14 @@ def _insert_card(data):
         return jsonify({"error": f"{c['title']} isn't in RAR's reviewed list as of this Brainstem release ({', '.join(unreviewed)}). "
                                  "Inserting it runs its code on this computer.",
                         "needs_yes": True, "card": _card_label(c)}), 400
-    # Replacing a different agent you have needs your yes too, even for a reviewed card.
-    replacing = [x["filename"] for x in _card_label(c)["agents"] if x["replaces"]]
-    if replacing and not accepted:
-        return jsonify({"error": f"{c['title']} would replace your {', '.join(replacing)} with different code. "
-                                 "The version you have now would be kept in agents/.past/, but would no longer run.",
-                        "needs_yes": True, "card": _card_label(c)}), 400
     with _agents_write_lock:
+        # Replacing a different agent you have needs your yes too, even for a reviewed card. Checked under
+        # the lock, so a file dropped while RAR's list was being read can't slip past it.
+        replacing = [x["filename"] for x in _card_label(c)["agents"] if x["replaces"]]
+        if replacing and not accepted:
+            return jsonify({"error": f"{c['title']} would replace your {', '.join(replacing)} with different code. "
+                                     "The version you have now would be kept in agents/.past/, but would no longer run.",
+                            "needs_yes": True, "card": _card_label(c)}), 400
         return _insert_card_locked(c)
 
 
@@ -3564,6 +3569,16 @@ def _agents_dir_ignores_case():
 
 def _insert_card_locked(c):
     c = dict(c, agents=[dict(a, filename=_on_disk_name(a["filename"])) for a in c["agents"]])
+    for a in c["agents"]:
+        here = os.path.join(AGENTS_PATH, a["filename"])
+        try:
+            odd = os.path.exists(here) and a["filename"] not in os.listdir(AGENTS_PATH)
+        except OSError:
+            odd = False
+        if odd:                                # e.g. your Weather_Agent.py: writing would keep that spelling, which never loads
+            other = next((e for e in os.listdir(AGENTS_PATH) if e.lower() == a["filename"].lower()), "a file")
+            return jsonify({"error": f"{c['title']} carries {a['filename']}, and you have {other}, which this computer "
+                                     f"treats as the same file. Rename or remove {other} first. Nothing was changed."}), 400
     if _agents_dir_ignores_case() and len({a["filename"].lower() for a in c["agents"]}) != len(c["agents"]):
         return jsonify({"error": f"{c['title']} carries two agent files whose names differ only in letter case, "
                                  "so nothing was inserted."}), 400
@@ -3575,22 +3590,39 @@ def _insert_card_locked(c):
             before = _file_sha(os.path.join(AGENTS_PATH, a["filename"]))
             body, code = _install_agent_payload(a["filename"], a["agent"], "card")
             if body.get("status") != "ok":
-                raise RuntimeError(f"{a['filename']}: {body.get('error')}")
+                err = body.get("error") or ""
+                if "did not load as an agent" in err:
+                    err = "it did not load as an agent"
+                raise RuntimeError(f"{a['filename']}: {err}")
             done.append({"filename": a["filename"], "reviewed": card_reviewed(a["sha256"]), "needs": a["needs"],
                          "put_in": before != a["sha256"], "agents": body.get("agents", []),
                          "replaced": body.get("kept_version")})
             note = body["message"].split("successfully.", 1)[-1].strip()
             if note:
                 notes.append(note)
-    except (Exception, SystemExit) as e:
+        insertion = uuid.uuid4().hex                # every agent this insertion records: ejected together
+        _record_insertion(c, done, insertion)       # no record, no insert: an agent without one couldn't be ejected
+    except BaseException as e:
         _agents_restore(snap, names)
         try:
             load_agents()
         except Exception:
             pass
-        return jsonify({"error": f"{c['title']} couldn't be inserted ({e}). None of its agents were installed; "
+        if not isinstance(e, (Exception, SystemExit)):
+            raise                               # Ctrl-C and the like: rolled back, then let through
+        why = f"couldn't record it in agents/.drive.json ({e.strerror or e})" if isinstance(e, OSError) else str(e)
+        return jsonify({"error": f"{c['title']} couldn't be inserted ({why}). None of its agents were installed; "
                                  "your agent files are back as they were."}), 400
-    insertion = uuid.uuid4().hex                    # every agent this insertion records: ejected together
+    there = [r["filename"] for r in done if not r["put_in"]]
+    message = f"Inserted {c['title']}" + (f" ({len(done)} agents)." if len(done) > 1 else ".")
+    if there:
+        message += f" Already here, exactly: {', '.join(there)}."
+    return jsonify({"status": "ok", "message": " ".join([message] + notes),
+                    "card": {"title": c["title"], "agents": [{k: r[k] for k in ("filename", "reviewed", "needs")} for r in done],
+                             "skipped": c["skipped"]}}), 200
+
+
+def _record_insertion(c, done, insertion):
     with _drive_lock:
         d = _drive_read()
         for a, row in zip(c["agents"], done):
@@ -3604,13 +3636,6 @@ def _insert_card_locked(c):
             # exactly (names and titles collide and change), so eject never guesses: it takes out exactly what
             # one insertion put in, and an agent an earlier insertion put in is ejected with that one.
         _drive_write(d)
-    there = [r["filename"] for r in done if not r["put_in"]]
-    message = f"Inserted {c['title']}" + (f" ({len(done)} agents)." if len(done) > 1 else ".")
-    if there:
-        message += f" Already here, exactly: {', '.join(there)}."
-    return jsonify({"status": "ok", "message": " ".join([message] + notes),
-                    "card": {"title": c["title"], "agents": [{k: r[k] for k in ("filename", "reviewed", "needs")} for r in done],
-                             "skipped": c["skipped"]}}), 200
 
 
 @app.route("/agents", methods=["GET"])
@@ -3676,7 +3701,11 @@ def agents_delete(filename):
                 return jsonify({"error": "Agent not found"}), 404
             names = sorted(n for n, f in _AGENT_FILES.items()
                            if os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(filepath)))
-            if _LOADED_SHA.get(filepath) != hashlib.sha256(gone).hexdigest():
+            gone_sha = hashlib.sha256(gone).hexdigest()
+            worked = bool(names) if _LOADED_SHA.get(filepath) == gone_sha else None
+            if worked is None and _SEEN_SHA.get(filepath) == gone_sha:
+                worked = False                 # the last load saw these exact bytes, and they didn't answer
+            if _LOADED_SHA.get(filepath) != gone_sha:
                 names = []
             try:
                 _store_past_bytes(gone)
@@ -3689,7 +3718,7 @@ def agents_delete(filename):
             except OSError as e:               # locked, read-only folder, in use: nothing changed
                 return jsonify({"error": f"Couldn't delete {safe_name} ({e.strerror or e}). Nothing was changed."}), 409
             try:
-                _keep_past_version(safe_name, gone, bool(names), None, "delete", names)
+                _keep_past_version(safe_name, gone, worked, None, "delete", names)
             except OSError as e:               # no history line, no delete: put it back exactly
                 _atomic_write_bytes(filepath, gone)
                 return jsonify({"error": f"Couldn't record the delete of {safe_name} in agents/.versions.jsonl "
