@@ -1554,7 +1554,7 @@ def _versions_log():
     """Every line of the history that reads; a damaged line is skipped, never fatal."""
     out = []
     try:
-        with open(_versions_path(), encoding="utf-8") as f:
+        with open(_versions_path(), encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
                     e = json.loads(line)
@@ -1597,7 +1597,7 @@ def _store_past_bytes(octets):
     """Keep these bytes in agents/.past/, by fingerprint. Writing the same bytes twice is a no-op."""
     sha = hashlib.sha256(octets).hexdigest()
     path = _past_bytes_path(sha)
-    if not os.path.exists(path):
+    if _file_sha(path) != sha:              # missing, or damaged since: write it (again)
         os.makedirs(_past_dir(), exist_ok=True)
         _atomic_write_bytes(path, octets)
     return sha
@@ -1954,12 +1954,20 @@ _LOADED_SHA = {}    # file -> sha256 of the bytes that loaded, so a stale answer
 
 
 def load_agents():
+    """Every agent in agents/. Waits for any insert, import, eject or delete in progress to finish,
+    so a chat never sees half of one (or code that is about to be put back)."""
+    with _agents_write_lock:
+        return _load_agents_unlocked()
+
+
+def _load_agents_unlocked():
     agents = {}
     loaded_files, loaded_sha = {}, {}
     pattern = os.path.join(AGENTS_PATH, "*_agent.py")
     files = sorted(glob.glob(pattern))
 
     for filepath in files:
+        before = _file_sha(filepath)
         loaded = _load_agent_from_file(filepath)
         for name, instance in loaded.items():
             if name in agents:
@@ -1971,8 +1979,8 @@ def load_agents():
                 continue
             agents[name] = instance
             loaded_files[name] = filepath
-            if filepath not in loaded_sha:
-                loaded_sha[filepath] = _file_sha(filepath)
+            if filepath not in loaded_sha:      # None if the file changed while it loaded: no pointer
+                loaded_sha[filepath] = before if _file_sha(filepath) == before else None
             _point(instance, os.path.basename(filepath), loaded_sha[filepath])
             print(f"[brainstem] Agent loaded: {name}")
 
@@ -3163,6 +3171,15 @@ def read_card_file(data):
     """A card file's agents, each checked against the card's own fingerprint. Raises ValueError.
     A card carries one agent, or several (a factory card); other .py files ride along but aren't agents."""
     try:
+        return _read_card_file(data)
+    except ValueError:
+        raise
+    except Exception:                       # deeply nested JSON or code, odd markup: damaged, never a crash
+        raise ValueError("That card file is damaged or isn't put together the way a card file is.")
+
+
+def _read_card_file(data):
+    try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("That isn't a card file.")
@@ -3222,7 +3239,7 @@ def read_card_file(data):
             raise ValueError(f"{title}: {name} isn't text.")
         if text.count(opener) != 1 or shown not in section:
             raise ValueError(f"{title}: the code it shows for {name} isn't the code it runs, so nothing was inserted.")
-        if not re.fullmatch(r"[A-Za-z0-9_]+_agent\.py", name) or name == "basic_agent.py":
+        if not re.fullmatch(r"[A-Za-z0-9_]+_agent\.py", name) or name.lower() == "basic_agent.py":
             skipped.append(name)          # it rides in the card (a helper script), but it isn't an agent
             continue
         agents.append({"filename": name, "sha256": sha, "agent": octets, "needs": _agent_needs(octets)})
@@ -3360,7 +3377,8 @@ def drive_list():
 def drive_eject():
     """Take a card out: its agent file goes, unless it was changed after it went in (then it stays)."""
     import werkzeug.utils
-    name = werkzeug.utils.secure_filename(str((request.get_json(silent=True) or {}).get("filename") or ""))
+    body = request.get_json(silent=True)
+    name = werkzeug.utils.secure_filename(str((body if isinstance(body, dict) else {}).get("filename") or ""))
     with _agents_write_lock, _drive_lock:
         d = _drive_read()
         e = d.get(name)
@@ -3371,17 +3389,43 @@ def drive_eject():
         kept = sha is not None and sha != e.get("sha256")
         restored = None
         if sha is not None and not kept:
+            with open(path, "rb") as fh:
+                card_bytes = fh.read()
             back = [(k, v) for k, v in _kept_versions(name)          # exactly what this insertion replaced
                     if k == e.get("replaced") and not v["restored"]
                     and v["sha256"] != sha and os.path.exists(_past_bytes_path(v["sha256"]))]
+            try:
+                _store_past_bytes(card_bytes)    # the card's bytes are kept too: eject loses nothing
+            except OSError as err:
+                return jsonify({"error": f"Couldn't keep {name} in agents/.past/ ({err}), so nothing was ejected."}), 409
             if back:                           # the version before this card comes back as the current one
                 k, restored = back[-1]
                 with open(_past_bytes_path(restored["sha256"]), "rb") as fh:
-                    _atomic_write_bytes(path, fh.read())
+                    old = fh.read()
+                before_q = {(q["file"], q["reason"]) for q in _quarantine_snapshot()}
+                _atomic_write_bytes(path, old)
+                try:
+                    _load_agents_unlocked()
+                except Exception:
+                    pass
+                clash = [q for q in _quarantine_snapshot() if (q["file"], q["reason"]) not in before_q
+                         and "duplicate agent name" in str(q["reason"])]
+                if clash:                      # it would knock out an agent you chose since: change nothing
+                    _atomic_write_bytes(path, card_bytes)
+                    try:
+                        _load_agents_unlocked()
+                    except Exception:
+                        pass
+                    return jsonify({"error": f"Ejecting {e.get('title') or name} would bring back the version before it, "
+                                             f"but its agent name is now used by {clash[0]['file']}. Delete or rename that "
+                                             "agent first. Nothing was changed."}), 409
                 _versions_append({"event": "restored", "agent": name, "version": k,
-                                  "at": datetime.now(timezone.utc).isoformat(), "why": "eject"})
+                                  "at": datetime.now(timezone.utc).isoformat(), "why": "eject",
+                                  "card_sha256": sha})
             else:
                 os.remove(path)
+                _versions_append({"event": "ejected", "agent": name, "sha256": sha,
+                                  "at": datetime.now(timezone.utc).isoformat()})
         d.pop(name, None)
         if restored and isinstance(restored.get("card"), dict):
             d[name] = restored["card"]
@@ -3537,7 +3581,7 @@ def agents_delete(filename):
         safe_name += '.py'
     # basic_agent.py is the shared base class every agent imports — deleting it breaks
     # all of them. It isn't a usable agent and the UI never lists it, so refuse.
-    if safe_name == "basic_agent.py":
+    if safe_name.lower() == "basic_agent.py":
         return jsonify({"error": "basic_agent.py is the shared base class and cannot be deleted."}), 400
     filepath = os.path.join(AGENTS_PATH, safe_name)
     if os.path.exists(filepath):
@@ -3548,7 +3592,10 @@ def agents_delete(filename):
                 gone = fh.read()
             worked = any(os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(filepath))
                          for f in _AGENT_FILES.values()) and _LOADED_SHA.get(filepath) == hashlib.sha256(gone).hexdigest()
-            _keep_past_version(safe_name, gone, worked, None, "delete")
+            try:
+                _keep_past_version(safe_name, gone, worked, None, "delete")
+            except OSError as e:
+                return jsonify({"error": f"Couldn't keep {safe_name} in agents/.past/ ({e}), so it wasn't deleted."}), 409
             os.remove(filepath)
             with _drive_lock:
                 d = _drive_read()
@@ -3582,7 +3629,7 @@ def agents_import():
     # Ensure it matches the glob pattern *_agent.py
     if not safe_name.endswith('_agent.py'):
         safe_name = safe_name[:-3] + '_agent.py'
-    if safe_name == "basic_agent.py":
+    if safe_name.lower() == "basic_agent.py":
         return jsonify({
             "error": "basic_agent.py is the shared base class and cannot be replaced.",
         }), 400
@@ -3625,7 +3672,11 @@ def _install_agent_payload(safe_name, payload, how="drop"):
             except Exception:
                 previous_worked = []
         if previous_payload != payload:
-            _store_past_bytes(previous_payload)   # kept before anything is overwritten
+            try:
+                _store_past_bytes(previous_payload)   # kept before anything is overwritten
+            except OSError as e:
+                return ({"error": f"Couldn't keep the previous version of {safe_name} in agents/.past/ ({e}), "
+                                  "so nothing was changed."}, 200)
     _atomic_write_bytes(filepath, payload)
 
     # load_agents() swallows per-file errors (returns {} for a broken file), so it

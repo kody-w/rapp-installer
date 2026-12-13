@@ -1844,6 +1844,7 @@
   }
 
   async function ejectCard(filename) {
+    if (!confirm(`Eject the card that put in ${filename}? If it replaced a version, that version comes back; its own copy is kept in agents/.past/.`)) return;
     try {
       const r = await fetch(`${API}/drive/eject`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename })
@@ -1889,7 +1890,7 @@
         if (item.agents && item.agents.length > 0) {
           title.textContent = item.agents.join(', ');
           subtitle.textContent = card
-            ? `card \u00b7 ${card.title}${card.reviewed === true ? ' \u00b7 reviewed' : ' \u00b7 not reviewed'}${card.state === 'changed' ? ' \u00b7 changed since' : ''}${card.plays ? ` \u00b7 played ${card.plays}\u00d7` : ''}`
+            ? `card \u00b7 ${card.title}${card.reviewed === true ? ' \u00b7 reviewed' : card.reviewed === false ? ' \u00b7 not reviewed' : ' \u00b7 review not checked'}${card.state === 'changed' ? ' \u00b7 changed since' : ''}${card.plays ? ` \u00b7 played ${card.plays}\u00d7` : ''}`
             : item.filename;
           nameWrap.appendChild(title);
           nameWrap.appendChild(subtitle);
@@ -3680,10 +3681,11 @@
     if (!fullTranscript.length) { alert('Nothing to export yet.'); return; }
     // Anything in a chat can name this computer's folders; an exported chat says ~ instead.
     const home = s => typeof s === 'string'
-          // a home folder anywhere (Windows, Mac, Linux, WSL; plain or JSON-escaped), except after a web host
-          ? s.replace(/(^|[^A-Za-z0-9\/\\]|\?\\{1,2})[A-Za-z]:(\\{1,2}|\/)Users(?:\\{1,2}|\/)(?:[^\\\/\s"'`<>|*?:]+(?: [^\\\/\s"'`<>|*?:]+){0,2}(?=\\|\/)|[^\\\/\s"'`<>|*?:,;)\]}\u2018\u2019\u201c\u201d]+)/gi, '$1~')
-             .replace(/(^|[^A-Za-z0-9._-])(?:\/mnt\/[a-z])?\/Users\/(?:[^\/\s"'`\\<>]+(?: [^\/\s"'`\\<>]+){0,2}(?=\/)|[^\/\s"'`\\<>:,;)\]}\u2018\u2019\u201c\u201d]+)/g, '$1~')
-             .replace(/(^|[^A-Za-z0-9._-])\/(?:var\/)?home\/[^\/\s"'`\\<>:,;)\]}]+(?=\/)/g, '$1~')
+          // a home folder anywhere (Windows, Mac, Linux, WSL; plain or JSON-escaped), except after a web host;
+          // a name with spaces is taken up to the next folder separator (at most four words)
+          ? s.replace(/(^|[^A-Za-z0-9\/\\]|\?\\{1,2})[A-Za-z]:(\\{1,2}|\/)Users(?:\\{1,2}|\/)(?:[^\\\/\s"`<>|*?:]+(?: [^\\\/\s"`<>|*?:]+){0,3}(?=\\|\/)|[^\\\/\s"'`<>|*?:,;)\]}\u2018\u2019\u201c\u201d]+)/gi, '$1~')
+             .replace(/(^|[^A-Za-z0-9._-])(?:\/mnt\/[a-z])?\/Users\/(?:[^\/\s"`\\<>]+(?: [^\/\s"`\\<>]+){0,3}(?=\/)|[^\/\s"'`\\<>:,;)\]}\u2018\u2019\u201c\u201d]+)/g, '$1~')
+             .replace(/(^|[^A-Za-z0-9._-])\/(?:var\/)?home\/[^\/\s"`\\<>:,;)\]}]+(?: [^\/\s"`\\<>]+){0,3}(?=\/)/g, '$1~')
              .replace(/(^|[^A-Za-z0-9._-])\/root(?=\/)/g, '$1~')
           : s;
     const payload = {

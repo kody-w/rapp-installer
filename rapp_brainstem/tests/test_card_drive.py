@@ -556,3 +556,94 @@ def test_new_bytes_of_the_same_size_in_the_same_second_run_the_new_code(client, 
     for word in (b"BBBB", b"CCCC", b"DDDD"):
         drop_py(client, AGENT.replace(b"hello from a card", word))
         assert bs.load_agents()["HelloCard"].perform() == word.decode()
+
+
+# ── Found by the fifth review; each reproduced before it was fixed ──
+
+def test_a_card_can_never_replace_the_base_class_whatever_the_letter_case(client, drive):
+    for name in ("Basic_agent.py", "BASIC_AGENT.py"):
+        bad = card_file().replace(b"hello_card_agent.py", name.encode())
+        r = post(client, "/drive/read", bad)
+        assert r.status_code == 400 and r.is_json, (name, r.get_data()[:200])
+    assert drop_py(client, AGENT, name="Basic_agent.py").status_code == 400
+    assert client.delete("/agents/Basic_agent.py").status_code == 400
+
+
+@pytest.mark.parametrize("bad", [
+    card_file().replace(b'<section id="rar-card-text">', b'<section id="rar-card-text"</section>'),
+    card_file().replace(b'id="rar-card">', b'id="rar-card">' + b"[" * 100000, 1),
+])
+def test_a_damaged_card_is_a_400_never_a_crash(client, drive, bad):
+    for route in ("/drive/read", "/agents/import"):
+        r = post(client, route, bad, accept=ACCEPT)
+        assert r.status_code == 400 and r.is_json, (route, r.status_code)
+
+
+def test_eject_with_an_odd_body_is_never_a_crash(client, drive):
+    for body in ([1], "x", 5, None):
+        r = client.post("/drive/eject", json=body)
+        assert r.status_code == 404 and r.is_json
+
+
+def test_eject_keeps_the_cards_bytes_and_says_so_in_the_history(client, drive):
+    post(client, "/agents/import", card_file(), accept=ACCEPT)
+    client.post("/drive/eject", json={"filename": NAME})
+    assert kept(drive, AGENT) and history(drive)[-1]["event"] == "ejected"
+
+
+def test_eject_never_knocks_out_an_agent_you_chose_since(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    (drive / NAME).write_bytes(AGENT)                                   # tool HelloCard
+    post(client, "/agents/import", card_file(AGENT.replace(b'"HelloCard"', b'"HelloPro"')))
+    assert drop_py(client, AGENT.replace(b"hello from a card", b"classic"), name="zz_classic_agent.py").get_json()["status"] == "ok"
+    r = client.post("/drive/eject", json={"filename": NAME})
+    assert r.status_code == 409 and "Nothing was changed" in r.get_json()["error"]
+    agents = bs.load_agents()
+    assert agents["HelloCard"].perform() == "classic" and "HelloPro" in agents and not bs._quarantine_snapshot()
+
+
+def test_a_bad_byte_in_the_history_is_skipped_like_any_damaged_line(client, drive):
+    (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"a"))
+    drop_py(client, AGENT.replace(b"hello from a card", b"b"))
+    with open(drive / ".versions.jsonl", "ab") as f:
+        f.write(b"\xff\xfe broken\n")
+    assert drop_py(client, AGENT.replace(b"hello from a card", b"c")).get_json()["status"] == "ok"
+    assert client.delete(f"/agents/{NAME}").status_code == 200
+    assert [e["version"] for e in bs._versions_log() if e["event"] == "kept"] == [1, 2, 3]
+
+
+def test_if_the_old_version_cant_be_kept_nothing_changes(client, drive):
+    import os, stat
+    (drive / NAME).write_bytes(AGENT.replace(b"hello from a card", b"a"))
+    (drive / ".past").mkdir()
+    os.chmod(drive / ".past", stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        r = drop_py(client, AGENT.replace(b"hello from a card", b"b")).get_json()
+        assert "nothing was changed" in r.get("error", "") and b'"a"' in (drive / NAME).read_bytes()
+        assert client.delete(f"/agents/{NAME}").status_code == 409 and (drive / NAME).exists()
+    finally:
+        os.chmod(drive / ".past", stat.S_IRWXU)
+
+
+def test_a_chat_never_sees_half_of_a_card_that_is_put_back(client, drive, monkeypatch):
+    import threading
+    seen, stop = [], threading.Event()
+    real = bs._install_agent_payload
+
+    def slow(name, payload, how="drop"):
+        body = real(name, payload, how)
+        stop.wait(0.05)                                                   # a chat could load right now
+        return {"error": "did not load"}, 200
+    monkeypatch.setattr(bs, "_install_agent_payload", slow)
+
+    def chats():
+        while not stop.is_set():
+            seen.append("HelloCard" in bs.load_agents())
+    t = threading.Thread(target=chats)
+    t.start()
+    try:
+        assert post(client, "/agents/import", card_file(), accept=ACCEPT).status_code == 400
+    finally:
+        stop.set()
+        t.join()
+    assert not any(seen) and not (drive / NAME).exists()
