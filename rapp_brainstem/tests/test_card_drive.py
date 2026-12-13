@@ -754,7 +754,8 @@ def test_a_card_reinserted_after_an_edit_ejects_what_each_insertion_put_in(clien
     (drive / "alpha_agent.py").write_bytes(alpha.replace(b"hello from a card", b"edited"))
     post(client, "/agents/import", card, accept=ACCEPT)                 # repair: alpha back, beta already here
     r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
-    assert r["removed"] == ["alpha_agent.py"] and r["still_in"] == ["beta_agent.py"] and "beta_agent.py" in r["message"]
+    assert r["removed"] == ["alpha_agent.py"] and r["still_in"] == ["beta_agent.py"]
+    assert "Also in from another insertion of Two: beta_agent.py" in r["message"]
     assert [c["filename"] for c in client.get("/drive").get_json()["cards"]] == ["beta_agent.py"]
     assert client.post("/drive/eject", json={"filename": "beta_agent.py"}).get_json()["removed"] == ["beta_agent.py"]
     assert client.get("/drive").get_json()["cards"] == []
@@ -935,3 +936,25 @@ def test_a_card_updates_an_agent_whose_name_differs_only_in_letter_case(client, 
     assert [c["filename"] for c in client.get("/drive").get_json()["cards"]] == ["hello_card_agent.py"]
     assert bs.load_agents()["HelloCard"].perform() == "hello from a card"
     assert client.post("/drive/eject", json={"filename": "hello_card_agent.py"}).get_json()["removed"] == ["hello_card_agent.py"]
+
+
+def test_an_exact_name_on_disk_is_always_the_file_even_beside_a_case_variant_link(drive):
+    (drive / "weather_agent.py").write_bytes(AGENT)
+    other = drive / "WEATHER_AGENT.py"
+    if other.exists():
+        pytest.skip("this filesystem ignores letter case: one name, one file")
+    os.link(drive / "weather_agent.py", other)
+    assert bs._on_disk_name("weather_agent.py") == "weather_agent.py"
+
+
+def test_still_in_never_names_a_file_that_is_gone_or_was_changed(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    alpha = AGENT.replace(b"HelloCard", b"Alpha")
+    beta = AGENT.replace(b"HelloCard", b"Beta")
+    card = _two_agent_card(alpha, beta)
+    post(client, "/agents/import", card)
+    (drive / "alpha_agent.py").unlink()
+    post(client, "/agents/import", card, accept=ACCEPT)                 # alpha back: a second insertion
+    (drive / "beta_agent.py").write_bytes(beta.replace(b"hello from a card", b"edited"))
+    r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
+    assert r["removed"] == ["alpha_agent.py"] and r["still_in"] == []

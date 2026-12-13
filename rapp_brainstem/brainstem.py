@@ -3361,8 +3361,9 @@ def _card_label(c):
     """What a card would put here, before it goes in."""
     out = []
     for a in c["agents"]:
-        there = _file_sha(os.path.join(AGENTS_PATH, a["filename"]))
-        out.append({"filename": a["filename"], "sha256": a["sha256"], "reviewed": card_reviewed(a["sha256"]),
+        fname = _on_disk_name(a["filename"])   # the name it will really have here
+        there = _file_sha(os.path.join(AGENTS_PATH, fname))
+        out.append({"filename": fname, "sha256": a["sha256"], "reviewed": card_reviewed(a["sha256"]),
                     "needs": a["needs"], "already": there == a["sha256"], "replaces": bool(there) and there != a["sha256"]})
     return {"title": c["title"], "seed": c["seed"], "agents": out, "skipped": c["skipped"],
             "accept": _card_accept(c)}
@@ -3456,8 +3457,10 @@ def drive_eject():
                                              + (f"; already out: {', '.join(out)}." if out else ".")}), 409
                 out.append(fname)
             d.pop(fname, None)
-        # Never guessed, only said: agents an earlier insertion of a card with this same title put in.
-        still_in = sorted(n for n, x in d.items() if x.get("title") == e.get("title"))
+        # Never guessed, only said: agents another insertion of a card with this same title put in that are
+        # still exactly as it put them in (a file gone or changed since isn't the card's to take out).
+        still_in = sorted(n for n, x in d.items() if x.get("title") == e.get("title")
+                          and _file_sha(os.path.join(AGENTS_PATH, n)) == x.get("sha256"))
         _drive_write_quietly(d)            # the files are right either way; a stale entry heals next eject
     try:
         load_agents()
@@ -3472,8 +3475,8 @@ def drive_eject():
         message += (f" The version {fname} replaced is kept as agents/.past/{v['sha256']}.py; to bring it back, "
                     f"rename a copy to {fname} and drop it in.")
     if still_in:
-        message += (f" Still in from an earlier insertion of {e.get('title') or name}: {', '.join(still_in)}."
-                    " Eject that too to take it out.")
+        message += (f" Also in from another insertion of {e.get('title') or name}: {', '.join(still_in)};"
+                    " eject it too to take it out.")
     return jsonify({"status": "ok", "ejected": True, "kept": bool(stayed), "removed": out, "stayed": stayed,
                     "still_in": still_in,
                     "previous": [f"{v['sha256']}.py" for _, v in previous], "message": message})
@@ -3530,9 +3533,12 @@ def _on_disk_name(name):
     (macOS, Windows): Weather_agent.py and weather_agent.py are then one file, and every record has to
     use the name the file really has. On a case-sensitive filesystem they're different files: unchanged."""
     try:
+        entries = os.listdir(AGENTS_PATH)
+        if name in entries:                    # that exact spelling is there: it is the file, always
+            return name
         here = os.path.join(AGENTS_PATH, name)
-        for entry in os.listdir(AGENTS_PATH):
-            if (entry != name and entry.lower() == name.lower()
+        for entry in entries:
+            if (entry.lower() == name.lower() and re.fullmatch(r"[A-Za-z0-9_]+_agent\.py", entry)
                     and os.path.samefile(os.path.join(AGENTS_PATH, entry), here)):
                 return entry
     except OSError:
@@ -3540,9 +3546,18 @@ def _on_disk_name(name):
     return name
 
 
+def _agents_dir_ignores_case():
+    """True when agents/ treats Weather_agent.py and weather_agent.py as one file (macOS, Windows)."""
+    base = os.path.join(AGENTS_PATH, "basic_agent.py")
+    try:
+        return os.path.samefile(base, os.path.join(AGENTS_PATH, "BASIC_AGENT.PY"))
+    except OSError:
+        return False
+
+
 def _insert_card_locked(c):
     c = dict(c, agents=[dict(a, filename=_on_disk_name(a["filename"])) for a in c["agents"]])
-    if len({a["filename"].lower() for a in c["agents"]}) != len(c["agents"]):
+    if _agents_dir_ignores_case() and len({a["filename"].lower() for a in c["agents"]}) != len(c["agents"]):
         return jsonify({"error": f"{c['title']} carries two agent files whose names differ only in letter case, "
                                  "so nothing was inserted."}), 400
     names = [a["filename"] for a in c["agents"]]
