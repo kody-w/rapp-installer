@@ -213,8 +213,18 @@ function Run-Installer {
     param([string]$Pin)
     $runArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Runner, '-Installer', $Installer, '-CaseHome', $script:HOMEDIR)
     if ($Pin) { $runArgs += @('-Pin', $Pin) }
-    $lines = @(& $PsExe @runArgs 2>&1 | ForEach-Object { "$_" })
-    $script:RC = $LASTEXITCODE
+    # The installer's TEMP (backups, files set aside) is the case's own, so the
+    # test can see that nothing is left behind.
+    $caseTemp = Join-Path $script:CASE 'tmp'
+    New-Item -ItemType Directory -Force -Path $caseTemp | Out-Null
+    $savedTemp = $env:TEMP
+    $env:TEMP = $caseTemp
+    try {
+        $lines = @(& $PsExe @runArgs 2>&1 | ForEach-Object { "$_" })
+        $script:RC = $LASTEXITCODE
+    } finally {
+        $env:TEMP = $savedTemp
+    }
     $script:OUT = ($lines -join "`n")
     [System.IO.File]::WriteAllText((Join-Path $script:CASE 'out.log'), $script:OUT)
 }
@@ -427,6 +437,66 @@ Run-Installer
 Check "exits 0 and launches the install as it is" { ($script:RC -eq 0) -and (Has "STUB launch at $A") }
 Check "says the check failed and nothing was changed" { (Has "[red]  [X] Could not check for updates: fatal:") -and (Has "Nothing was changed - starting your current install (v?, $(Short $A)).") }
 Check "install untouched" { ((Snapshot) -eq $BEFORE) -and (-not (Test-Path (SrcFile 'VERSION'))) }
+Show-LogOnFail $f0
+
+# -- 12. The release ships a file the user already has (untracked): updated ---
+Write-Host "--- the release ships an agent the user already has: updated, theirs kept ---"
+New-Case 'collide'
+$f0 = $script:FAIL
+Write-Text (SrcFile 'agents\weather_agent.py') "class Weather: pass  # USER-WEATHER`n"
+Write-Text (Join-Path $script:UP 'rapp_brainstem\agents\weather_agent.py') "class Weather: pass  # SHIPPED-WEATHER`n"
+Write-Text (Join-Path $script:UP 'rapp_brainstem\brainstem.py') "print(`"brainstem W`")`n"
+G @('-C', $script:UP, 'add', '-A') | Out-Null
+G @('-C', $script:UP, 'commit', '--quiet', '-m', 'ship weather_agent.py') | Out-Null
+G @('-C', $script:UP, 'push', '--quiet', $script:BARE, 'main') | Out-Null
+$W = G @('-C', $script:UP, 'rev-parse', 'HEAD')
+Run-Installer
+Check "HEAD is now origin/main" { ((Head-Of) -eq $W) -and (Read-Text (SrcFile 'brainstem.py')).Contains('brainstem W') }
+Check "the user's bytes are kept over the shipped copy" { (Read-Text (SrcFile 'agents\weather_agent.py')).Contains('USER-WEATHER') }
+Check "the release's copy is in git" { (Gs @('show', 'HEAD:rapp_brainstem/agents/weather_agent.py')).Contains('SHIPPED-WEATHER') }
+Check "says so, naming the file" { Has "[OK] Kept your own rapp_brainstem/agents/weather_agent.py in place of the copy this release ships; the release's copy is in git" }
+Check "reports the upgrade truthfully" { (Has "[OK] Upgrade complete: v0.6.20 (") -and (Has "-> v0.6.20 ($(Short $W))") -and (Lacks "Update failed") }
+Check "other user files survived; nothing left set aside" {
+    ((Read-Text (SrcFile 'soul.md')).Contains('USER-SOUL-EDIT')) -and (Test-Path (SrcFile 'agents\my_custom_agent.py')) -and (@(Get-ChildItem -Path (Join-Path $script:CASE 'tmp') -Filter 'brainstem-aside-*' -ErrorAction SilentlyContinue).Count -eq 0)
+}
+Check-UpgradeClaim
+Run-Installer
+Check "the next run is up to date (never stuck), theirs still kept" { (Has "[OK] Already up to date (v0.6.20, $(Short $W))") -and (Read-Text (SrcFile 'agents\weather_agent.py')).Contains('USER-WEATHER') }
+Show-LogOnFail $f0
+
+# -- 13. Same, but the update fails part-way: everything put back exactly ------
+Write-Host "--- the release ships an agent the user has, update fails part-way: restored exactly ---"
+New-Case 'collidefail'
+$f0 = $script:FAIL
+$A = Head-Of
+Write-Text (SrcFile 'agents\weather_agent.py') "class Weather: pass  # USER-WEATHER`n"
+Write-Text (Join-Path $script:UP 'rapp_brainstem\agents\weather_agent.py') "class Weather: pass  # SHIPPED-WEATHER`n"
+Write-Text (Join-Path $script:UP 'rapp_brainstem\web\index.html') "<html>W</html>`n"
+G @('-C', $script:UP, 'add', '-A') | Out-Null
+G @('-C', $script:UP, 'commit', '--quiet', '-m', 'ship weather_agent.py, change web') | Out-Null
+G @('-C', $script:UP, 'push', '--quiet', $script:BARE, 'main') | Out-Null
+$BEFORE = Snapshot
+$STATUS_BEFORE = Gs @('status', '--porcelain', '--untracked-files=all')
+$lock = [System.IO.File]::Open((SrcFile 'web\index.html'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+try { Run-Installer } finally { $lock.Close() }
+$restored = (((Snapshot) -eq $BEFORE) -and ((Gs @('status', '--porcelain', '--untracked-files=all')) -eq $STATUS_BEFORE))
+Write-Host "    (install restored exactly: $restored)"
+Check "says the update failed, in red" { Has "[red]  [X] Update failed: " }
+Check "the message is exactly what the state supports" {
+    if ($restored) {
+        (Has "[red]      Nothing was changed - keeping your current install (v0.6.20, $(Short $A)).") -and (Lacks "could not be put back")
+    } else {
+        (Has "could not be put back exactly as it was") -and (Lacks "Nothing was changed")
+    }
+}
+Check "install exactly as before, untracked files included" { $restored }
+Check "the user's own file is back, byte for byte" {
+    $t = Read-Text (SrcFile 'agents\weather_agent.py')
+    $t.Contains('USER-WEATHER') -and (-not $t.Contains('SHIPPED'))
+}
+Check "nothing left set aside; never claims success" {
+    (@(Get-ChildItem -Path (Join-Path $script:CASE 'tmp') -Filter 'brainstem-aside-*' -ErrorAction SilentlyContinue).Count -eq 0) -and (Lacks "Upgrade complete") -and (Lacks "Kept your own")
+}
 Show-LogOnFail $f0
 
 } catch {

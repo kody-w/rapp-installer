@@ -114,6 +114,8 @@ run_installer() {
         # Users run `curl ... | bash`: the installer's own `set -e`, no -u, no pipefail.
         set +u +o pipefail
         export HOME="$CASE/home"
+        mkdir -p "$CASE/tmp"
+        export TMPDIR="$CASE/tmp"
         cd "$CASE"
         # shellcheck disable=SC1090
         source "$LIB"
@@ -415,6 +417,63 @@ check "says the check failed and nothing was changed" \
     'has "Could not check for updates: fatal:" && has "Nothing was changed — starting your current install (v?, ${A:0:7})"'
 check "install untouched" '[ "$(snapshot)" = "$BEFORE" ] && [ ! -e "$SRC/rapp_brainstem/VERSION" ]'
 show_log_on_fail "$f0"
+
+# ── 17. The target ships a file the user already has (untracked) → updated ───
+echo "--- the release ships an agent the user already has: updated, theirs kept ---"
+new_case collide
+f0=$FAIL
+printf 'class Weather: pass  # USER-WEATHER\n' > "$SRC/rapp_brainstem/agents/weather_agent.py"
+printf 'class Weather: pass  # SHIPPED-WEATHER\n' > "$UP/rapp_brainstem/agents/weather_agent.py"
+printf 'print("brainstem W")\n' > "$UP/rapp_brainstem/brainstem.py"
+git -C "$UP" add -A
+git -C "$UP" commit --quiet -m "ship weather_agent.py"
+git -C "$UP" push --quiet "$BARE" main
+W="$(git -C "$UP" rev-parse HEAD)"
+run_installer
+check "HEAD is now origin/main" '[ "$(head_of)" = "$W" ] && grep -q "brainstem W" "$SRC/rapp_brainstem/brainstem.py"'
+check "the user's bytes are kept over the shipped copy" 'grep -q USER-WEATHER "$SRC/rapp_brainstem/agents/weather_agent.py"'
+check "the release's copy is in git" 'git -C "$SRC" show HEAD:rapp_brainstem/agents/weather_agent.py | grep -q SHIPPED-WEATHER'
+check "says so, naming the file" 'has "Kept your own rapp_brainstem/agents/weather_agent.py in place of the copy this release ships; the release'"'"'s copy is in git"'
+check "reports the upgrade truthfully" 'has "Upgrade complete: v0.6.20 (${W:0:7})" && lacks "Update failed"'
+check "other user files survived; nothing left set aside" \
+    'grep -q USER-SOUL-EDIT "$SRC/rapp_brainstem/soul.md" && [ -f "$SRC/rapp_brainstem/agents/my_custom_agent.py" ] && [ -z "$(ls "$CASE/tmp" | grep brainstem-aside)" ]'
+run_installer
+check "the next run is up to date (never stuck), theirs still kept" \
+    'has "Already up to date (v0.6.20, ${W:0:7})" && grep -q USER-WEATHER "$SRC/rapp_brainstem/agents/weather_agent.py"'
+show_log_on_fail "$f0"
+
+# ── 18. Same, but the update fails part-way → everything put back exactly ────
+echo "--- the release ships an agent the user has, update fails part-way: restored exactly ---"
+new_case collidefail
+f0=$FAIL
+A="$(head_of)"
+printf 'class Weather: pass  # USER-WEATHER\n' > "$SRC/rapp_brainstem/agents/weather_agent.py"
+printf 'class Weather: pass  # SHIPPED-WEATHER\n' > "$UP/rapp_brainstem/agents/weather_agent.py"
+printf '<html>W</html>\n' > "$UP/rapp_brainstem/web/index.html"
+git -C "$UP" add -A
+git -C "$UP" commit --quiet -m "ship weather_agent.py, change web"
+git -C "$UP" push --quiet "$BARE" main
+BEFORE="$(snapshot)"
+STATUS_BEFORE="$(git -C "$SRC" status --porcelain --untracked-files=all)"
+chmod a-w "$SRC/rapp_brainstem/web"
+run_installer
+chmod u+w "$SRC/rapp_brainstem/web"
+check "says the update failed, and nothing was changed" \
+    'has "Update failed: error: unable to unlink" && has "Nothing was changed — keeping your current install (v0.6.20, ${A:0:7})"'
+check "install exactly as before, untracked files included" \
+    '[ "$(snapshot)" = "$BEFORE" ] && [ "$(git -C "$SRC" status --porcelain --untracked-files=all)" = "$STATUS_BEFORE" ]'
+check "the user's own file is back, byte for byte, still untracked" \
+    'grep -q USER-WEATHER "$SRC/rapp_brainstem/agents/weather_agent.py" && ! grep -q SHIPPED "$SRC/rapp_brainstem/agents/weather_agent.py"'
+check "nothing left set aside; never claims success" \
+    '[ -z "$(ls "$CASE/tmp" | grep brainstem-aside)" ] && lacks "Upgrade complete" && lacks "Kept your own"'
+show_log_on_fail "$f0"
+
+# ── 19. A failure reason never ends on a dangling colon ──────────────────────
+echo "--- git's listed file names are part of the reason ---"
+check "names follow an 'error: ... following ...:' line, three at most" \
+    '[ "$( (source "$LIB"; git_error_reason "$(printf "error: The following untracked working tree files would be overwritten by merge:\n\ta/x.py\n\ta/y.py\n\ta/z.py\n\ta/w.py\nPlease move or remove them before you merge.\nAborting")") )" = "error: The following untracked working tree files would be overwritten by merge: a/x.py, a/y.py, a/z.py (and 1 more)" ]'
+check "a plain fatal: line is unchanged" \
+    '[ "$( (source "$LIB"; git_error_reason "$(printf "fatal: repository not found\nmore")") )" = "fatal: repository not found" ]'
 
 # ── 9. Launch never changes code ─────────────────────────────────────────────
 echo "--- launch has no update of its own ---"

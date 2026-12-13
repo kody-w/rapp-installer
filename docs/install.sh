@@ -109,12 +109,27 @@ install_python() {
 }
 
 # The line of git's output that says why it failed (its first fatal:/error: line,
-# else its last non-empty line). Empty input → empty output.
+# else its last non-empty line). When that line ends in a colon ("error: The
+# following untracked working tree files would be overwritten by merge:"), the
+# names git lists after it are added, three at most, so a reason never ends on
+# a dangling colon. Empty input → empty output.
 git_error_reason() {
-    local r
-    r=$(printf '%s\n' "$1" | grep -E -m1 '^(fatal|error):' || true)
-    [ -n "$r" ] || r=$(printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | tail -1 || true)
-    printf '%s' "$r"
+    printf '%s\n' "$1" | awk '
+        !found && /^(fatal|error):/ { r = $0; found = 1; open = (r ~ /:[ \t]*$/); next }
+        found && open {
+            if ($0 ~ /^[ \t]*$/) next
+            if ($0 ~ /^(Please |Aborting|hint:|error:|fatal:|warning:)/) { open = 0; next }
+            s = $0; gsub(/^[ \t]+|[ \t]+$/, "", s); n++
+            if (n <= 3) names = names (n > 1 ? ", " : "") s
+            next
+        }
+        !found && $0 !~ /^[ \t]*$/ { last = $0 }
+        END {
+            if (found) {
+                if (n > 0) { sub(/[ \t]+$/, "", r); r = r " " names; if (n > 3) r = r " (and " (n - 3) " more)" }
+                printf "%s", r
+            } else printf "%s", last
+        }'
 }
 
 # Short form of a commit id for messages ("unknown" when there is none).
@@ -390,10 +405,43 @@ fast_forward_to_target() {
         fi
     fi
 
+    # 1b. A file of the user's own (untracked or ignored) at a path the target
+    #     adds — say an agent of theirs with the name of one this release now
+    #     ships — would make git refuse the update on every run. Set each one
+    #     aside, outside src; it is put back afterwards, whatever happens.
+    local added="" aside="" p="" merge_ran=false
+    local moved=()
+    if [ "$failed" != true ]; then
+        if ! added=$(git -c core.quotepath=off diff --name-only --no-renames --diff-filter=A "$OLD_HEAD" "$TARGET_SHA" 2>/dev/null); then
+            failed=true
+            err="git diff failed"
+        fi
+    fi
+    if [ "$failed" != true ] && [ -n "$added" ]; then
+        while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            [ -e "$p" ] || [ -L "$p" ] || continue
+            if [ -z "$aside" ] && ! aside=$(mktemp -d "${TMPDIR:-/tmp}/brainstem-aside-XXXXXX" 2>/dev/null); then
+                aside=""
+                failed=true
+                err="could not create a folder to set your own $p aside"
+                break
+            fi
+            if mkdir -p "$aside/$(dirname "$p")" && mv "$p" "$aside/$p"; then
+                moved+=("$p")
+            else
+                failed=true
+                err="could not set your own $p aside"
+                break
+            fi
+        done <<< "$added"
+    fi
+
     # 2. Fast-forward. On a branch: merge --ff-only. On a detached HEAD (a
     #    formerly pinned install): land on main — unless a local main has commits
     #    of its own, which stays untouched while HEAD moves to the target.
     if [ "$failed" != true ]; then
+        merge_ran=true
         if [ -n "$old_symref" ]; then
             if ! err=$(git merge --ff-only --quiet "$TARGET_SHA" 2>&1); then
                 failed=true
@@ -436,10 +484,26 @@ fast_forward_to_target() {
                 echo -e "    Check ~/.brainstem/src with git status and git stash list."
             fi
         fi
+        # 4. Put the user's own files back over the copies this release ships —
+        #    their bytes win, as they did before the update; git keeps the release's.
+        if [ "${#moved[@]}" -gt 0 ]; then
+            local kept=() lost=()
+            for p in "${moved[@]}"; do
+                if mkdir -p "$(dirname "$p")" && rm -rf "$p" && mv "$aside/$p" "$p"; then kept+=("$p"); else lost+=("$p"); fi
+            done
+            if [ "${#kept[@]}" -gt 0 ]; then
+                echo -e "  ${GREEN}✓${NC} Kept your own ${kept[*]} in place of the copy this release ships; the release's copy is in git (cd ~/.brainstem/src && git checkout -- ${kept[*]})"
+            fi
+            if [ "${#lost[@]}" -gt 0 ]; then
+                echo -e "  ${YELLOW}⚠${NC} Could not put back your own ${lost[*]}; it is in ${aside}"
+            else
+                rm -rf "$aside"
+            fi
+        fi
         return 0
     fi
 
-    # 4. Failure: put everything back exactly as it was.
+    # 5. Failure: put everything back exactly as it was.
     UPDATE_FAILED=true
     echo -e "  ${RED}✗ Update failed: ${err}${NC}"
     local restored=true now_head="" now_symref="" now_status="" now_stash="" now_main=""
@@ -461,6 +525,26 @@ fast_forward_to_target() {
     if [ "$restored" = true ] && [ "$stashed" = true ]; then
         git stash pop --index --quiet >/dev/null 2>&1 || restored=false
     fi
+    # Files the failed update wrote at paths it adds are not in OLD_HEAD, so the
+    # reset leaves them; nothing was there before (a file of the user's there was
+    # set aside), so remove them. Then put the user's own files back.
+    if [ "$merge_ran" = true ] && [ -n "$added" ]; then
+        while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            [ -e "$p" ] || [ -L "$p" ] || continue
+            git ls-files --error-unmatch -- "$p" >/dev/null 2>&1 && continue
+            rm -rf "$p" 2>/dev/null || restored=false
+        done <<< "$added"
+    fi
+    local back_failed=false
+    for p in "${moved[@]}"; do
+        if ! { mkdir -p "$(dirname "$p")" && mv "$aside/$p" "$p"; }; then
+            back_failed=true
+            restored=false
+        fi
+        [ -e "$p" ] || [ -L "$p" ] || restored=false
+    done
+    if [ -n "$aside" ] && [ "$back_failed" != true ]; then rm -rf "$aside"; fi
 
     # Check it, rather than assume it.
     now_head=$(git rev-parse --verify --quiet HEAD 2>/dev/null) || now_head=""
@@ -489,6 +573,9 @@ fast_forward_to_target() {
         echo -e "  ${RED}  It could not be put back exactly as it was: ~/.brainstem/src is at $(short_sha "$now_head") (${where}), and its files may be a mix of the two versions.${NC}"
         if [ "$stashed" = true ] && [ "$now_stash" = "$stash_after" ]; then
             echo -e "  ${RED}  Your edits to tracked files are saved in git stash (cd ~/.brainstem/src && git stash list).${NC}"
+        fi
+        if [ "$back_failed" = true ]; then
+            echo -e "  ${RED}  Your own files that were set aside are in ${aside}.${NC}"
         fi
         echo -e "  ${RED}  See it with: cd ~/.brainstem/src && git status${NC}"
     fi

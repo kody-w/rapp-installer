@@ -51,14 +51,34 @@ function Print-Banner {
 }
 
 # The line of git's output that says why it failed (its first fatal:/error: line,
-# else its last non-empty line). Accepts the lines captured with 2>&1.
+# else its last non-empty line). When that line ends in a colon ("error: The
+# following untracked working tree files would be overwritten by merge:"), the
+# names git lists after it are added, three at most, so a reason never ends on a
+# dangling colon. Accepts the lines captured with 2>&1.
 function Get-GitErrorReason {
     param($Lines)
     $text = @($Lines | ForEach-Object { "$_" } | Where-Object { $_ -and $_.Trim() })
-    $hit = @($text | Where-Object { $_ -match '^(fatal|error):' })
-    if ($hit.Count -gt 0) { return [string]$hit[0] }
-    if ($text.Count -gt 0) { return [string]$text[$text.Count - 1] }
-    return ""
+    $idx = -1
+    for ($i = 0; $i -lt $text.Count; $i++) {
+        if ($text[$i] -match '^(fatal|error):') { $idx = $i; break }
+    }
+    if ($idx -lt 0) {
+        if ($text.Count -gt 0) { return [string]$text[$text.Count - 1] }
+        return ""
+    }
+    $reason = ([string]$text[$idx]).TrimEnd()
+    if ($reason.EndsWith(':')) {
+        $names = @()
+        for ($j = $idx + 1; $j -lt $text.Count; $j++) {
+            if ($text[$j] -match '^(Please |Aborting|hint:|error:|fatal:|warning:)') { break }
+            $names += ([string]$text[$j]).Trim()
+        }
+        if ($names.Count -gt 0) {
+            $reason = $reason + " " + (@($names | Select-Object -First 3) -join ", ")
+            if ($names.Count -gt 3) { $reason = $reason + " (and $($names.Count - 3) more)" }
+        }
+    }
+    return $reason
 }
 
 # Short form of a commit id for messages ("unknown" when there is none).
@@ -635,10 +655,49 @@ function Update-ToTarget {
         }
     }
 
+    # 1b. A file of the user's own (untracked or ignored) at a path the target adds
+    #     (say an agent of theirs with the name of one this release now ships)
+    #     would make git refuse the update on every run. Set each one aside,
+    #     outside src; it is put back afterwards, whatever happens.
+    $added = @()
+    $moved = @()
+    $aside = ""
+    $mergeRan = $false
+    if (-not $failed) {
+        $d = Invoke-GitOut @("-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", "--diff-filter=A", $OldHead, $Target)
+        if ($d.Ok) {
+            $added = @($d.Text -split "`n" | Where-Object { $_ })
+        } else {
+            $failed = $true
+            $reason = "git diff failed"
+        }
+    }
+    if (-not $failed) {
+        foreach ($p in $added) {
+            $full = Join-Path $src $p
+            if (-not (Test-Path -LiteralPath $full)) { continue }
+            try {
+                if (-not $aside) {
+                    $aside = Join-Path $env:TEMP ("brainstem-aside-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+                    New-Item -ItemType Directory -Force -Path $aside -ErrorAction Stop | Out-Null
+                }
+                $dest = Join-Path $aside $p
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) -ErrorAction Stop | Out-Null
+                Move-Item -LiteralPath $full -Destination $dest -Force -ErrorAction Stop
+                $moved += $p
+            } catch {
+                $failed = $true
+                $reason = "could not set your own $p aside ($($_.Exception.Message))"
+                break
+            }
+        }
+    }
+
     # 2. Fast-forward. On a branch: merge --ff-only. On a detached HEAD (a formerly
     #    pinned install): land on main, unless a local main has commits of its own,
     #    which stays untouched while HEAD moves to the target.
     if (-not $failed) {
+        $mergeRan = $true
         if ($oldSymref) {
             $r = Invoke-Git @("merge", "--ff-only", "--quiet", $Target)
         } else {
@@ -687,10 +746,35 @@ function Update-ToTarget {
                 }
             }
         }
+        # 4. Put the user's own files back over the copies this release ships:
+        #    their bytes win, as they did before the update; git keeps the release's.
+        if ($moved.Count -gt 0) {
+            $kept = @()
+            $lost = @()
+            foreach ($p in $moved) {
+                $full = Join-Path $src $p
+                try {
+                    if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop }
+                    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $full) -ErrorAction Stop | Out-Null
+                    Move-Item -LiteralPath (Join-Path $aside $p) -Destination $full -Force -ErrorAction Stop
+                    $kept += $p
+                } catch {
+                    $lost += $p
+                }
+            }
+            if ($kept.Count -gt 0) {
+                Write-Host "  [OK] Kept your own $($kept -join ' ') in place of the copy this release ships; the release's copy is in git (in $src run: git checkout -- $($kept -join ' '))" -ForegroundColor Green
+            }
+            if ($lost.Count -gt 0) {
+                Write-Host "  [!] Could not put back your own $($lost -join ' '); it is in $aside" -ForegroundColor Yellow
+            } else {
+                Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
         return $true
     }
 
-    # 4. Failure: put everything back exactly as it was.
+    # 5. Failure: put everything back exactly as it was.
     $script:UpdateFailed = $true
     Write-Host "  [X] Update failed: $reason" -ForegroundColor Red
     $restored = $true
@@ -712,6 +796,30 @@ function Update-ToTarget {
     if ($restored -and $stashed) {
         if (-not (Invoke-Git @("stash", "pop", "--index", "--quiet")).Ok) { $restored = $false }
     }
+    # Files the failed update wrote at paths it adds are not in OldHead, so the
+    # reset leaves them; nothing was there before (a file of the user's there was
+    # set aside), so remove them. Then put the user's own files back.
+    if ($mergeRan) {
+        foreach ($p in $added) {
+            $full = Join-Path $src $p
+            if (-not (Test-Path -LiteralPath $full)) { continue }
+            if ((Invoke-Git @("ls-files", "--error-unmatch", $p)).Ok) { continue }
+            try { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop } catch { $restored = $false }
+        }
+    }
+    $backFailed = $false
+    foreach ($p in $moved) {
+        $full = Join-Path $src $p
+        try {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $full) -ErrorAction Stop | Out-Null
+            Move-Item -LiteralPath (Join-Path $aside $p) -Destination $full -Force -ErrorAction Stop
+        } catch {
+            $backFailed = $true
+            $restored = $false
+        }
+        if (-not (Test-Path -LiteralPath $full)) { $restored = $false }
+    }
+    if ($aside -and (-not $backFailed)) { Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue }
 
     # Check it, rather than assume it.
     $nowHead = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
@@ -740,6 +848,9 @@ function Update-ToTarget {
         Write-Host "      It could not be put back exactly as it was: $src is at $(Get-ShortSha $nowHead) ($where), and its files may be a mix of the two versions." -ForegroundColor Red
         if ($stashed -and ($nowStash -eq $stashAfter)) {
             Write-Host "      Your edits to tracked files are saved in git stash (in $src run: git stash list)." -ForegroundColor Red
+        }
+        if ($backFailed) {
+            Write-Host "      Your own files that were set aside are in $aside." -ForegroundColor Red
         }
         Write-Host "      See it with: git status (in $src)" -ForegroundColor Red
     }
