@@ -169,9 +169,11 @@ def test_an_exported_chat_says_tilde_for_every_home_folder_the_notes_name():
     from pathlib import Path
     page = (Path(bs.__file__).parent / "index.html").read_text(encoding="utf-8")
     start = page.index("const home = s =>")
-    fn = page[start:page.index(": s;", start) + 4]
-    body = fn + "\nfunction go(c) { return JSON.stringify(c.map(home)); }\n"
-    cases = list(SCRUB_CASES)
+    fn = page[start:page.index(": home(v);", start) + 10]          # home() and deep(), as the page has them
+    body = fn + "\nfunction go(c) { return JSON.stringify(c.map(deep)); }\n"
+    nested = {"role": "assistant", "content": [{"type": "text", "text": "see /Users/kw/notes.txt"}],
+              "meta": {"paths": ["C:\\Users\\kw\\a.txt"], "n": 3, "ok": True, "none": None}}
+    cases = list(SCRUB_CASES) + [nested]
     with tempfile.TemporaryDirectory() as tmp:
         data = os.path.join(tmp, "cases.json")
         with open(data, "w") as f:
@@ -188,4 +190,30 @@ def test_an_exported_chat_says_tilde_for_every_home_folder_the_notes_name():
         else:
             pytest.skip("no JavaScript engine here")
     assert r.returncode == 0, r.stderr
-    assert dict(zip(cases, json.loads(r.stdout))) == SCRUB_CASES
+    got = json.loads(r.stdout)
+    assert dict(zip(cases[:-1], got[:-1])) == SCRUB_CASES
+    assert got[-1] == {"role": "assistant", "content": [{"type": "text", "text": "see ~/notes.txt"}],
+                       "meta": {"paths": ["~\\a.txt"], "n": 3, "ok": True, "none": None}}
+
+
+def test_rar_is_never_asked_while_the_agents_lock_is_held(client, drive, monkeypatch):
+    # A slow RAR answer (up to 6 s) under the lock would make every chat wait for it.
+    real = bs._agents_write_lock
+    held = []
+
+    class Watch:
+        def __enter__(self):
+            real.__enter__()
+            held.append(True)
+
+        def __exit__(self, *a):
+            held.pop()
+            return real.__exit__(*a)
+    asked_under_lock = []
+    monkeypatch.setattr(bs, "_agents_write_lock", Watch())
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: asked_under_lock.append(bool(held)) or True)
+    (drive / "alpha_agent.py").write_bytes(agent("Alpha", "mine"))
+    c = page([("alpha_agent.py", agent("Alpha", "card")), ("beta_agent.py", agent("Beta", "card"))])
+    assert post(client, "/agents/import", c).status_code == 400           # replaces yours: needs a yes
+    assert post(client, "/agents/import", c, accept=yes(c)).status_code == 200
+    assert asked_under_lock and not any(asked_under_lock)

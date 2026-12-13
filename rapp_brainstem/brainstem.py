@@ -3364,7 +3364,9 @@ def _card_label(c):
     for a in c["agents"]:
         fname = _on_disk_name(a["filename"])   # the name it will really have here
         there = _file_sha(os.path.join(AGENTS_PATH, fname))
-        out.append({"filename": fname, "sha256": a["sha256"], "reviewed": card_reviewed(a["sha256"]),
+        known = c.get("reviewed") or {}         # asked once before the write lock, so no fetch ever runs under it
+        out.append({"filename": fname, "sha256": a["sha256"],
+                    "reviewed": known[a["sha256"]] if a["sha256"] in known else card_reviewed(a["sha256"]),
                     "needs": a["needs"], "already": there == a["sha256"], "replaces": bool(there) and there != a["sha256"]})
     return {"title": c["title"], "seed": c["seed"], "agents": out, "skipped": c["skipped"],
             "accept": _card_accept(c)}
@@ -3523,7 +3525,8 @@ def _insert_card(data):
         c = read_card_file(data)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-    unreviewed = [a["filename"] for a in c["agents"] if card_reviewed(a["sha256"]) is not True]
+    c = dict(c, reviewed={a["sha256"]: card_reviewed(a["sha256"]) for a in c["agents"]})   # RAR asked once, here
+    unreviewed = [a["filename"] for a in c["agents"] if c["reviewed"][a["sha256"]] is not True]
     accepted = hmac.compare_digest((request.form.get("accept") or "").strip().lower().encode(), _card_accept(c).encode())
     if unreviewed and not accepted:
         return jsonify({"error": f"{c['title']} isn't in RAR's reviewed list as of this Brainstem release ({', '.join(unreviewed)}). "
@@ -3594,7 +3597,7 @@ def _insert_card_locked(c):
                 if "did not load as an agent" in err:
                     err = "it did not load as an agent"
                 raise RuntimeError(f"{a['filename']}: {err}")
-            done.append({"filename": a["filename"], "reviewed": card_reviewed(a["sha256"]), "needs": a["needs"],
+            done.append({"filename": a["filename"], "reviewed": c["reviewed"][a["sha256"]], "needs": a["needs"],
                          "put_in": before != a["sha256"], "agents": body.get("agents", []),
                          "replaced": body.get("kept_version")})
             note = body["message"].split("successfully.", 1)[-1].strip()

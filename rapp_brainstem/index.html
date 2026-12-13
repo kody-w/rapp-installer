@@ -3694,13 +3694,17 @@
              .replace(/(^|[^A-Za-z0-9._-])\/(?:var\/)?home\/[^\/\s"`\\<>:,;)\]}]+(?: [^\/\s"`\\<>]+){0,3}(?=\/)/g, '$1~')
              .replace(/(^|[^A-Za-z0-9._-])\/root(?=\/)/g, '$1~')
           : s;
+    // every string at any depth: an imported turn can hold lists and objects, not only text
+    const deep = v => Array.isArray(v) ? v.map(deep)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deep(x)]))
+          : home(v);
     const payload = {
       schema: 'rapp-chat/1',
       exported_at: new Date().toISOString(),
       session_id: sessionId,
       brainstem_version: (document.getElementById('version-tag')?.textContent || '').replace(/^v/, '') || 'unknown',
       model: document.getElementById('model-select')?.value || 'unknown',
-      turns: fullTranscript.map(t => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, home(v)])))
+      turns: fullTranscript.map(t => deep(t))
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
