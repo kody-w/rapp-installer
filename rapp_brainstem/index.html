@@ -1027,7 +1027,7 @@
 
 <div id="drop-overlay">
   <span class="icon"><svg viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg></span>
-  Drop .py agent file to install
+  Drop an agent .py or a .card.html card to install
 </div>
 
 <div id="login-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="login-title">
@@ -1123,7 +1123,7 @@
           <!-- Populated by JS -->
         </ul>
         <div style="font-size:10px; color:#8b949e; margin-top:12px; text-align:center;">
-          Drag & drop agent.py files anywhere to install new agents
+          Drag & drop an agent.py or a .card.html card anywhere to install it
         </div>
       </div>
     </div>
@@ -1344,6 +1344,8 @@
       session_id: details.sessionId || null,
       timestamp: new Date().toISOString()
     };
+    // rapp-chat/1: which agent files answered, by fingerprint, so a shared chat can bring them back.
+    if (details.pointer && details.pointer.length) requestState.transcriptReply.pointer = details.pointer;
     insertReplyAfter(
       fullTranscript, requestState.transcriptTurn, requestState.transcriptReply
     );
@@ -1726,8 +1728,12 @@
     if (!files || files.length === 0) return;
     
     for (const file of files) {
+      if (file.name.toLowerCase().endsWith('.html')) {
+        await insertCard(file);
+        continue;
+      }
       if (!file.name.endsWith('.py')) {
-        alert('Only .py agent files are supported.');
+        alert('Only .py agent files and .card.html card files are supported.');
         continue;
       }
       if (!confirm(`Install ${file.name}? This executes Python code on your machine.`)) {
@@ -1743,7 +1749,7 @@
         });
         const data = await res.json();
         if (data.status === 'ok') {
-          alert(`Installed agent: ${file.name}`);
+          alert(data.message || `Installed agent: ${file.name}`);
           loadAgentsList();
         } else {
           alert(`Failed to import ${file.name}: ${data.error}`);
@@ -1800,10 +1806,71 @@
     }
   });
 
+  // ── Card drive ── a .card.html is a disk: read its label, say what it is, then insert it.
+  async function insertCard(file) {
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const r = await fetch(`${API}/drive/read`, { method: 'POST', body: fd });
+      const c = await r.json();
+      if (!r.ok) { alert(`Couldn't read ${file.name}: ${c.error}`); return; }
+      const lines = [`Insert the card "${c.title}"?`, ''];
+      for (const a of c.agents) {
+        lines.push(`${a.filename}: ` + (a.reviewed === true ? 'reviewed by RAR \u2713'
+          : a.reviewed === false ? "not in RAR's reviewed list as of this Brainstem release"
+          : "couldn't check with RAR right now (offline)"));
+        const missing = (a.needs && a.needs.missing) || [];
+        if (missing.length) lines.push(`  needs ${missing.join(', ')}, which isn't set in .env yet`);
+        if (a.replaces) lines.push(`  replaces your ${a.filename}; the version you have now is kept in agents/.past/ but no longer runs`);
+        if (a.already) lines.push('  that exact agent is already here');
+      }
+      if (c.agents.some(a => a.reviewed !== true)) lines.push('', "Only insert it if you trust where it came from: its agent runs Python on this computer with your access. (A newer card can be fine and simply not be in this Brainstem's list yet.)");
+      if (c.skipped && c.skipped.length) lines.push('', `It also carries ${c.skipped.join(', ')}, which isn't an agent and stays in the card.`);
+      if (!confirm(lines.join('\n'))) return;
+      const fd2 = new FormData();
+      fd2.append('file', file);
+      fd2.append('accept', c.accept);
+      const res = await fetch(`${API}/agents/import`, { method: 'POST', body: fd2 });
+      const d = await res.json();
+      if (d.status === 'ok') {
+        alert(`${d.message} It's ready on your next message.`);
+        loadAgentsList();
+      } else {
+        alert(`Couldn't insert ${c.title}: ${d.error}`);
+      }
+    } catch (err) {
+      // No answer we could read (a crash, or the Brainstem stopped): say so, and show what's really there.
+      alert(`Something went wrong inserting ${file.name}, so it's not known whether it went in (${err}). Your agents list shows what's installed now.`);
+      loadAgentsList();
+    }
+  }
+
+  async function ejectCard(filename) {
+    if (!confirm(`Eject the card that put in ${filename}? Every agent that insertion put in is taken out, except files changed since it went in; its copy, and any version it replaced, stay kept in agents/.past/.`)) return;
+    try {
+      const r = await fetch(`${API}/drive/eject`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename })
+      });
+      const d = await r.json();
+      if (!r.ok) alert(`Couldn't eject: ${d.error}`);
+      else if (d.kept || (d.previous && d.previous.length) || (d.removed && d.removed.length > 1)
+               || (d.still_in && d.still_in.length)) alert(d.message);
+      loadAgentsList();
+    } catch (e) {
+      alert(`Something went wrong ejecting, so it's not known what was taken out (${e}). Your agents list shows what's installed now.`);
+      loadAgentsList();
+    }
+  }
+
   async function loadAgentsList() {
     try {
       const res = await fetch(`${API}/agents`);
       const data = await res.json();
+      const cards = {};
+      try {
+        const dr = await fetch(`${API}/drive`);
+        if (dr.ok) for (const c of ((await dr.json()).cards || [])) cards[c.filename] = c;
+      } catch (e) { /* the list still shows without the drive */ }
       const ul = document.getElementById('agent-list-ul');
       ul.innerHTML = '';
       if (!data.files || data.files.length === 0) {
@@ -1823,9 +1890,12 @@
         title.className = 'agent-title';
         const subtitle = document.createElement('div');
         subtitle.className = 'agent-file';
+        const card = cards[item.filename];
         if (item.agents && item.agents.length > 0) {
           title.textContent = item.agents.join(', ');
-          subtitle.textContent = item.filename;
+          subtitle.textContent = card
+            ? `card \u00b7 ${card.title}${card.reviewed === true ? ' \u00b7 reviewed' : card.reviewed === false ? ' \u00b7 not reviewed' : ' \u00b7 review not checked'}${card.state === 'changed' ? ' \u00b7 changed since' : ''}${card.plays ? ` \u00b7 played ${card.plays}\u00d7` : ''}`
+            : item.filename;
           nameWrap.appendChild(title);
           nameWrap.appendChild(subtitle);
         } else {
@@ -1847,8 +1917,8 @@
         const delBtn = document.createElement('button');
         delBtn.className = 'export-btn del-btn';
         delBtn.style.color = '#f85149';
-        delBtn.textContent = 'Delete';
-        delBtn.onclick = async () => {
+        delBtn.textContent = card ? 'Eject' : 'Delete';
+        delBtn.onclick = card ? () => ejectCard(item.filename) : async () => {
           if (confirm(`Are you sure you want to remove ${item.filename}?`)) {
             try {
               const r = await fetch(`${API}/agents/${encodeURIComponent(item.filename)}`, { method: 'DELETE' });
@@ -2155,6 +2225,7 @@
       if (data.status === 'ok') {
         btn.textContent = 'Added ✓';
         btn.classList.add('added');
+        if (/previous version is kept/.test(data.message || '')) alert(data.message);
         loadAgentsList();
       } else {
         throw new Error(data.error || 'import failed');
@@ -2744,6 +2815,7 @@
         if (sidEl) sidEl.textContent = sessionId?.slice(0, 8) + '...';
         commitAssistantReply(requestState, d.response, {
           agentLogs: d.agent_logs,
+          pointer: d.agents_used,
           voiceResponse: d.voice_response,
           model: d.model,
           sessionId: d.session_id,
@@ -3030,6 +3102,7 @@
 
     commitAssistantReply(requestState, finalText, {
       agentLogs: finalLogs,
+      pointer: d.agents_used,
       voiceResponse: d.voice_response,
       model: d.model,
       sessionId: d.session_id,
@@ -3611,12 +3684,27 @@
 
   function exportChat() {
     if (!fullTranscript.length) { alert('Nothing to export yet.'); return; }
+    // Anything in a chat can name this computer's folders; an exported chat says ~ instead.
+    const home = s => typeof s === 'string'
+          // a home folder anywhere (Windows, Mac, Linux, WSL; plain or JSON-escaped), except after a web host;
+          // a name with spaces is taken up to the next folder separator (at most four words)
+          ? s.replace(/\\{2,4}wsl(?:\.localhost|\$)(?:\\{1,2}|\/)[^\\\/\s"`<>|*?:]+(?:\\{1,2}|\/)(?:home(?:\\{1,2}|\/)[^\\\/\s"'`<>|*?:,;)\]}]+|root(?=\\|\/))/gi, '~')
+             .replace(/(^|[^A-Za-z0-9\/\\]|\?\\{1,2})[A-Za-z]:(\\{1,2}|\/)Users(?:\\{1,2}|\/)(?:[^\\\/\s"`<>|*?:]+(?: [^\\\/\s"`<>|*?:]+){0,3}(?=\\|\/)|[^\\\/\s"'`<>|*?:,;)\]}\u2018\u2019\u201c\u201d]+)/gi, '$1~')
+             .replace(/(^|[^A-Za-z0-9._-])(?:\/mnt\/[a-z]\/[Uu]sers|\/Users)\/(?:[^\/\s"`\\<>]+(?: [^\/\s"`\\<>]+){0,3}(?=\/)|[^\/\s"'`\\<>:,;)\]}\u2018\u2019\u201c\u201d]+)/g, '$1~')
+             .replace(/(^|[^A-Za-z0-9._-])\/(?:var\/)?home\/[^\/\s"`\\<>:,;)\]}]+(?: [^\/\s"`\\<>]+){0,3}(?=\/)/g, '$1~')
+             .replace(/(^|[^A-Za-z0-9._-])\/root(?=\/)/g, '$1~')
+          : s;
+    // every string at any depth: an imported turn can hold lists and objects, not only text
+    const deep = v => Array.isArray(v) ? v.map(deep)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deep(x)]))
+          : home(v);
     const payload = {
+      schema: 'rapp-chat/1',
       exported_at: new Date().toISOString(),
       session_id: sessionId,
       brainstem_version: (document.getElementById('version-tag')?.textContent || '').replace(/^v/, '') || 'unknown',
       model: document.getElementById('model-select')?.value || 'unknown',
-      turns: fullTranscript
+      turns: fullTranscript.map(t => deep(t))
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -3636,6 +3724,9 @@
     }
     if (data.session_id != null && typeof data.session_id !== 'string') {
       throw new Error('Transcript session_id must be a string.');
+    }
+    if (!Array.isArray(data.turns) && Array.isArray(data.messages)) {
+      data = { ...data, turns: data.messages };   // the older {version, messages} export
     }
     if (!Array.isArray(data.turns) || !data.turns.length) {
       throw new Error('No turns found in file.');

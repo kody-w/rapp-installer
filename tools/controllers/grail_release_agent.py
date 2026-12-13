@@ -1,0 +1,323 @@
+"""GrailRelease: the Brainstem kernel's release process, as a controller.
+
+Reading this file tells you the rigor; running it enforces it. Every rule below is a refusal in code,
+not advice. It was written from the steps that passed by hand for v0.6.20 (rapp-installer PR #57).
+
+The rings, in order, each for ONE exact commit:
+
+    candidate   the tree is committed and clean, not on main, and VERSION is above every released or burned number
+    local       the kernel test suite, the long random-sequence stress run, `bash -n` on every shell installer
+                and test script, and tests/test_installer.sh (PowerShell is parsed by CI's static job)
+    ring0       the real installer in a sandbox: a fresh install and an upgrade of this checkout
+    ring2       real upgrades from each released baseline to this candidate
+    cards       real RAR agent cards insert and answer in a fresh Brainstem
+    review      an independent review of exactly this commit, reporting no confirmed bug
+    ci          every check on the pull request, for exactly this commit, has passed
+    ready       all of the above are green for the same commit; then it says so, with the evidence
+
+Rules, learned the hard way during v0.6.20:
+  * A ring never runs until every ring before it is green for this exact commit.
+  * Evidence is for a commit, never a branch: a new commit starts over from `candidate`.
+  * Never test or review a tree that is still changing: a dirty tree, or HEAD moving during a ring, voids that ring.
+  * Evidence is appended, never edited (one JSON line per result, in the evidence file).
+  * The reviewer is never the builder, and reports its own findings: `review` records a report file that names
+    this commit and says it found no confirmed bug. The controller reads it; it does not write it.
+  * When review rounds keep finding new edge cases in one feature, cut the feature: that is a human decision,
+    so the controller only refuses `ready`; it never decides what ships.
+  * It never merges, tags, pushes to main, or takes any other step that is the owner's.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+try:
+    from agents.basic_agent import BasicAgent
+except ImportError:  # run outside a Brainstem
+    class BasicAgent:
+        def __init__(self, name=None, metadata=None):
+            self.name, self.metadata = name, metadata
+
+RINGS = ["candidate", "local", "ring0", "ring2", "cards", "review", "ci"]
+BURNED = ["0.6.17", "0.6.18", "0.6.19"]          # numbers reused before; never again
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _run(cmd, cwd, timeout=3600, env=None):
+    r = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, text=True,
+                       timeout=timeout, env=env)
+    return r.returncode, (r.stdout + r.stderr)[-4000:]
+
+
+def _git(repo, *args):
+    code, out = _run(["git", "-C", repo, *args], repo, timeout=120)
+    if code:
+        raise RuntimeError(f"git {' '.join(args)}: {out.strip()}")
+    return out.strip()
+
+
+def _ver(s):
+    return tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+
+
+class GrailReleaseAgent(BasicAgent):
+    def __init__(self):
+        self.name = "GrailRelease"
+        self.metadata = {
+            "name": self.name,
+            "description": ("Run the Brainstem kernel release rings for one exact commit, in order, refusing any ring "
+                            "until the ones before it are green for that commit, and report readiness with evidence. "
+                            "Never merges or tags."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "run", "ready"],
+                               "description": "status: evidence so far; run: run one ring; ready: the final verdict"},
+                    "repo": {"type": "string", "description": "path to the rapp-installer checkout of the candidate"},
+                    "ring": {"type": "string", "enum": RINGS, "description": "the ring to run (action=run)"},
+                    "evidence": {"type": "string", "description": "evidence file (default: <repo>/../release-evidence.jsonl)"},
+                    "review_report": {"type": "string", "description": "path to the reviewer's report (ring=review)"},
+                    "pr": {"type": "string", "description": "pull request number on kody-w/rapp-installer (ring=ci)"},
+                    "baselines": {"type": "string", "description": "space-separated released commits to upgrade from (ring=ring2)"},
+                    "ring2_script": {"type": "string", "description": "path to the real-version upgrade preflight (ring=ring2)"},
+                    "cards_cmd": {"type": "string", "description": "command that inserts real cards and prints 'N tool(s) answer' (ring=cards)"},
+                    "cards_expected": {"type": "integer", "description": "how many agent cards must answer (ring=cards)"},
+                },
+                "required": ["action", "repo"],
+            },
+        }
+        super().__init__(name=self.name, metadata=self.metadata)
+
+    # ── evidence ──────────────────────────────────────────────────────────────
+
+    def _evidence_path(self, repo, evidence=None):
+        return evidence or os.path.join(os.path.dirname(os.path.abspath(repo)), "release-evidence.jsonl")
+
+    def _read(self, path):
+        out = []
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        continue                      # a torn line is skipped, never trusted
+        except OSError:
+            pass
+        return out
+
+    def _append(self, path, entry):
+        torn = False
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                if f.tell():
+                    f.seek(-1, 2)
+                    torn = f.read(1) != b"\n"      # a crash left half a line: start on a fresh one
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(("\n" if torn else "") + json.dumps(entry, sort_keys=True) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _green(self, path, sha):
+        """The latest result per ring for this exact commit."""
+        last = {}
+        for e in self._read(path):
+            if e.get("sha") == sha and e.get("ring") in RINGS:
+                last[e["ring"]] = e
+        return {r: e for r, e in last.items() if e.get("green") is True}
+
+    # ── the tree must hold still ──────────────────────────────────────────────
+
+    def _head(self, repo):
+        sha = _git(repo, "rev-parse", "HEAD")
+        dirty = _git(repo, "status", "--porcelain")      # untracked files count: a new conftest.py changes what runs
+        return sha, dirty
+
+    # ── rings ─────────────────────────────────────────────────────────────────
+
+    def _candidate(self, repo, **_):
+        branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+        if branch in ("main", "master", "HEAD"):
+            return False, f"on {branch}: a release candidate is a branch, never main"
+        version = open(os.path.join(repo, "rapp_brainstem", "VERSION")).read().strip()
+        rule = os.path.join(repo, "tests", "test_version_monotonic.sh")
+        if os.path.exists(rule):           # the repo's own rule is the authority (it knows the burned list)
+            code, out = _run(["bash", rule], repo, timeout=300)
+            last = out.strip().splitlines()[-1] if out.strip() else ""
+            if code:
+                return False, f"tests/test_version_monotonic.sh refused VERSION {version}: {last}"
+            return True, f"branch {branch}, VERSION {version}: {last}"
+        tags = [t for t in _git(repo, "tag", "--list").split() if re.search(r"\d+\.\d+\.\d+", t)]
+        try:
+            main_ver = _git(repo, "show", "origin/main:rapp_brainstem/VERSION").strip()
+        except RuntimeError:
+            main_ver = "0.0.0"
+        released = [main_ver] + BURNED + [re.search(r"\d+\.\d+\.\d+", t).group(0) for t in tags]
+        top = max(released, key=_ver)
+        if _ver(version) <= _ver(top):
+            return False, f"VERSION {version} is not above {top} (released, tagged or burned); numbers only go up"
+        return True, f"branch {branch}, VERSION {version} > {top}"
+
+    def _local(self, repo, **_):
+        rb = os.path.join(repo, "rapp_brainstem")
+        py = os.path.expanduser("~/.brainstem/venv/bin/python")
+        steps = [
+            ("suite", [py, "-m", "pytest", "tests/", "-q", "-p", "no:cacheprovider"], rb),
+            ("installers", "for f in *.sh *.command docs/*.sh docs/*.command tests/*.sh; do [ -f \"$f\" ] || continue; "
+                           "bash -n \"$f\" || exit 1; done", repo),
+            ("installer tests", f"PATH=\"{os.path.dirname(py)}:$PATH\" bash tests/test_installer.sh", repo),
+        ]
+        stress = os.path.join(rb, "tests", "test_card_drive_stress.py")
+        long_path = os.path.join(rb, "tests", "_tmp_long_stress_test.py")
+        if os.path.exists(stress):
+            steps.append(("long stress", [py, "-m", "pytest", long_path, "-q", "-p", "no:cacheprovider"], rb))
+        log = []
+        try:
+            for label, cmd, cwd in steps:
+                if label == "long stress":       # written only now, so the suite above never collects it
+                    with open(stress) as f:
+                        src = f.read().replace("range(6))", "range(6, 306))")
+                    with open(long_path, "w") as f:
+                        f.write(src)
+                code, out = _run(cmd, cwd)
+                tail = out.strip().splitlines()[-1] if out.strip() else ""
+                log.append(f"{label}: exit {code}: {tail}")
+                if code:
+                    return False, "\n".join(log)
+        finally:
+            if os.path.exists(os.path.join(rb, "tests", "_tmp_long_stress_test.py")):
+                os.remove(os.path.join(rb, "tests", "_tmp_long_stress_test.py"))
+        return True, "\n".join(log)
+
+    def _sandboxes(self, text):
+        return sorted(set(re.findall(r"/tmp/brainstem-preflight-[A-Za-z0-9]+", text)))
+
+    def _cleanup(self, text):
+        for d in self._sandboxes(text):        # only the sandboxes this run printed, never a glob
+            subprocess.run(["rm", "-rf", d], check=False)
+
+    def _ring0(self, repo, **_):
+        log = []
+        for scenario in ("fresh", "upgrade"):
+            code, out = _run(["bash", "tests/preflight_local.sh", scenario], repo)
+            self._cleanup(out)
+            result = [l for l in out.splitlines() if "preflight result" in l]
+            log.append(f"{scenario}: exit {code}: {result[-1].strip() if result else 'no result line'}")
+            if code or not result or " 0 failed" not in result[-1]:
+                return False, "\n".join(log)
+        return True, "\n".join(log)
+
+    def _ring2(self, repo, baselines="", ring2_script="", **_):
+        if not baselines.split() or not ring2_script:
+            return False, "ring2 needs the released baselines to upgrade from and the real-version preflight script"
+        version = open(os.path.join(repo, "rapp_brainstem", "VERSION")).read().strip()
+        log = []
+        for base in baselines.split():
+            env = dict(os.environ, PREFLIGHT_BASELINE=base)
+            code, out = _run(["bash", ring2_script, "upgrade"], repo, env=env)
+            self._cleanup(out)
+            result = [l for l in out.splitlines() if "preflight result" in l]
+            landed = f"upgraded to candidate v{version}" in out
+            log.append(f"from {base}: exit {code}: {result[-1].strip() if result else 'no result line'}; "
+                       f"{'landed on v' + version if landed else 'did NOT land on v' + version}")
+            if code or not result or " 0 failed" not in result[-1] or not landed:
+                return False, "\n".join(log)
+        return True, "\n".join(log)
+
+    def _cards(self, repo, cards_cmd="", cards_expected=0, **_):
+        if not cards_cmd or not cards_expected:
+            return False, "cards needs the real-card command and how many agent cards must answer"
+        code, out = _run(cards_cmd, repo)
+        m = re.search(r"(\d+) tool\(s\) answer", out)
+        n = int(m.group(1)) if m else 0
+        return n >= int(cards_expected), f"{n} of {cards_expected} agent cards answer"
+
+    def _review(self, repo, review_report="", sha="", **_):
+        if not review_report or not os.path.exists(review_report):
+            return False, "review needs the reviewer's report file; the controller never writes it"
+        text = open(review_report, encoding="utf-8", errors="replace").read()
+        if sha[:7] not in text:
+            return False, f"the report doesn't name commit {sha[:7]}: it reviewed something else"
+        verdict = re.search(r"(?im)^[\s#*>_-]*verdict\s*:?\s*\**\s*:?\s*(.+)$", text)
+        if not verdict:
+            return False, "the report has no 'Verdict:' line"
+        v = verdict.group(1).strip().strip("*_ ").lower()
+        # Ready means the word "ready" and nothing else, apart from naming the commit: any other word
+        # ("when", "unless", "pending", "(3 bugs below)") qualifies it, and a qualified verdict is not ready.
+        bare = re.sub(r"\b[0-9a-f]{7,40}\b|\b(for|at|on|of|commit|to|ship|release)\b|[\s.,!:;()\[\]`*_—–-]+", " ", v).split()
+        if bare == ["ready"]:
+            return True, f"report {os.path.basename(review_report)}: {verdict.group(1).strip()}"
+        if "ready" in bare and "not" not in bare:
+            return False, f"report says: {verdict.group(1).strip()} (a qualified verdict is not a ready one)"
+        return False, f"report says: {verdict.group(1).strip()}"
+
+    def _ci(self, repo, pr="", sha="", **_):
+        if not pr:
+            return False, "ci needs the pull request number"
+        code, out = _run(["gh", "pr", "view", pr, "--repo", "kody-w/rapp-installer", "--json", "headRefOid,statusCheckRollup"],
+                         repo, timeout=120)
+        if code:
+            return False, f"couldn't read PR {pr}: {out.strip()[-300:]}"
+        try:                                   # the JSON object only: gh may print hints after it
+            data = json.JSONDecoder().raw_decode(out[out.index("{"):])[0]
+        except ValueError as e:
+            return False, f"couldn't read gh's answer for PR {pr}: {e}"
+        if data.get("headRefOid") != sha:
+            return False, f"PR {pr} is at {str(data.get('headRefOid'))[:7]}, not {sha[:7]}: push this commit first"
+        checks = data.get("statusCheckRollup") or []
+        bad = [c.get("name") or c.get("context") for c in checks
+               if (c.get("conclusion") or c.get("state") or "").upper() not in ("SUCCESS", "NEUTRAL", "SKIPPED")]
+        if not checks:
+            return False, "no checks have run on this commit yet"
+        if bad:
+            return False, f"not passed yet: {', '.join(str(b) for b in bad)}"
+        return True, f"all {len(checks)} checks passed on {sha[:7]}"
+
+    # ── the controller ────────────────────────────────────────────────────────
+
+    def perform(self, action="status", repo="", ring="", evidence=None, **kw):
+        if not repo or not os.path.isdir(os.path.join(repo, ".git")):
+            return "Error: repo must be a git checkout of rapp-installer."
+        path = self._evidence_path(repo, evidence)
+        sha, dirty = self._head(repo)
+        green = self._green(path, sha)
+        if action == "status":
+            rows = [f"{r}: {'green' if r in green else 'not yet'}" for r in RINGS]
+            return f"Commit {sha[:7]}{' (tree has uncommitted changes)' if dirty else ''}\n" + "\n".join(rows)
+        if action == "ready":
+            missing = [r for r in RINGS if r not in green]
+            if dirty:
+                return f"Not ready: the tree has uncommitted changes; evidence is for commits only."
+            if missing:
+                return f"Not ready: {sha[:7]} still needs {', '.join(missing)}."
+            lines = [f"{r}: {green[r]['detail'].splitlines()[-1] if green[r]['detail'] else 'green'}" for r in RINGS]
+            return (f"Ready: every ring is green for {sha[:7]}. Merging and tagging are the owner's.\n" + "\n".join(lines))
+        if action != "run" or ring not in RINGS:
+            return f"Error: action must be status, run or ready; ring one of {', '.join(RINGS)}."
+        if dirty:
+            return "Refused: the tree has uncommitted changes. Commit first: a ring is evidence for one exact commit."
+        before = [r for r in RINGS[:RINGS.index(ring)] if r not in green]
+        if before:
+            return f"Refused: {ring} runs only after {', '.join(before)} {'is' if len(before) == 1 else 'are'} green for {sha[:7]}."
+        try:
+            ok, detail = getattr(self, "_" + ring)(repo, sha=sha, **kw)
+        except Exception as e:
+            ok, detail = False, f"{type(e).__name__}: {e}"
+        after, dirty_after = self._head(repo)
+        if after != sha or dirty_after:
+            ok, detail = False, f"the tree changed while {ring} ran ({sha[:7]} -> {after[:7]}); nothing it found counts"
+        self._append(path, {"sha": sha, "ring": ring, "green": bool(ok), "detail": detail, "at": _now()})
+        return f"{ring} for {sha[:7]}: {'GREEN' if ok else 'RED'}\n{detail}"
+
+
+if __name__ == "__main__":
+    args = dict(a.split("=", 1) for a in sys.argv[1:])
+    print(GrailReleaseAgent().perform(**args))
