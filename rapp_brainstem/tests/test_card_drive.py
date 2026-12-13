@@ -743,9 +743,9 @@ def test_ejecting_a_card_never_takes_an_agent_another_card_put_in(client, drive,
     assert client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()["removed"] == ["alpha_agent.py", "beta_agent.py"]
 
 
-# ── Found by the thirteenth review: a card that went in over two insertions is still one card ──
+# ── A card that went in over two insertions: each eject takes exactly what its insertion put in ──
 
-def test_a_card_reinserted_after_an_edit_ejects_whole(client, drive, monkeypatch):
+def test_a_card_reinserted_after_an_edit_ejects_what_each_insertion_put_in(client, drive, monkeypatch):
     monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
     alpha = AGENT.replace(b"HelloCard", b"Alpha")
     beta = AGENT.replace(b"HelloCard", b"Beta")
@@ -753,19 +753,22 @@ def test_a_card_reinserted_after_an_edit_ejects_whole(client, drive, monkeypatch
     post(client, "/agents/import", card)
     (drive / "alpha_agent.py").write_bytes(alpha.replace(b"hello from a card", b"edited"))
     post(client, "/agents/import", card, accept=ACCEPT)                 # repair: alpha back, beta already here
-    r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
-    assert sorted(r["removed"]) == ["alpha_agent.py", "beta_agent.py"]
+    assert client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()["removed"] == ["alpha_agent.py"]
+    assert [c["filename"] for c in client.get("/drive").get_json()["cards"]] == ["beta_agent.py"]
+    assert client.post("/drive/eject", json={"filename": "beta_agent.py"}).get_json()["removed"] == ["beta_agent.py"]
     assert client.get("/drive").get_json()["cards"] == []
 
 
-def test_an_update_card_that_changes_one_agent_still_ejects_whole(client, drive, monkeypatch):
+def test_an_update_card_that_changes_one_agent_ejects_what_it_put_in(client, drive, monkeypatch):
     monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
     alpha = AGENT.replace(b"HelloCard", b"Alpha")
     beta = AGENT.replace(b"HelloCard", b"Beta")
     post(client, "/agents/import", _two_agent_card(alpha, beta))
     post(client, "/agents/import", _two_agent_card(alpha.replace(b"hello from a card", b"v2"), beta), accept=ACCEPT)
-    r = client.post("/drive/eject", json={"filename": "beta_agent.py"}).get_json()
-    assert sorted(r["removed"]) == ["alpha_agent.py", "beta_agent.py"]
+    r = client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()
+    assert r["removed"] == ["alpha_agent.py"] and "agents/.past/" in r["message"]     # v1's alpha is named
+    assert "Beta" in bs.load_agents()                                                 # v1's insertion put beta in
+    assert client.post("/drive/eject", json={"filename": "beta_agent.py"}).get_json()["removed"] == ["beta_agent.py"]
     assert not {"Alpha", "Beta"} & set(bs.load_agents())
 
 
@@ -794,3 +797,12 @@ def test_a_card_that_carries_another_cards_agents_never_takes_them(client, drive
     assert sorted(r["removed"]) == sorted(n + "_agent.py" for n in second if n not in first)
     assert all((drive / (n + "_agent.py")).exists() for n in first)
     assert {c["title"] for c in client.get("/drive").get_json()["cards"]} == {"First"}
+
+
+def test_two_cards_with_the_same_title_never_take_each_others_agents(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    b = {n: AGENT.replace(b"HelloCard", n.capitalize().encode()) for n in ["alpha", "beta", "gamma"]}
+    post(client, "/agents/import", _card_of("Helper", [("alpha_agent.py", b["alpha"]), ("beta_agent.py", b["beta"])]))
+    post(client, "/agents/import", _card_of("Helper", [(n + "_agent.py", b[n]) for n in ["alpha", "beta", "gamma"]]))
+    assert client.post("/drive/eject", json={"filename": "gamma_agent.py"}).get_json()["removed"] == ["gamma_agent.py"]
+    assert (drive / "alpha_agent.py").exists() and (drive / "beta_agent.py").exists()
