@@ -1617,28 +1617,6 @@ def _kept_versions(name, log=None):
     return [(k, dict(e, restored=k in restored)) for k, e in kept]
 
 
-def _defined_names(octets):
-    """Agent names a file sets as literals (self.name = "X", or "name": "X"), read without running it."""
-    try:
-        tree = ast.parse(octets.decode("utf-8", errors="replace"))
-    except Exception:
-        return []
-    out = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            if any(isinstance(t, ast.Attribute) and t.attr == "name" for t in node.targets):
-                out.add(node.value.value)
-        elif isinstance(node, ast.Dict):
-            for k, v in zip(node.keys, node.values):
-                if (isinstance(k, ast.Constant) and k.value == "name" and isinstance(v, ast.Constant)
-                        and isinstance(v.value, str)):
-                    out.add(v.value)
-        elif isinstance(node, ast.keyword) and node.arg == "name" and isinstance(node.value, ast.Constant) \
-                and isinstance(node.value.value, str):
-            out.add(node.value.value)
-    return sorted(n for n in out if _AGENT_NAME_RE.match(n))
-
-
 def _keep_past_version(name, octets, worked, replaced_by=None, how="drop", agents=None):
     """Record the replaced bytes of agents/<name> as its next version. Returns k. Numbers come from
     the append-only log, so none is ever used twice while agents/.versions.jsonl is kept."""
@@ -1648,7 +1626,7 @@ def _keep_past_version(name, octets, worked, replaced_by=None, how="drop", agent
         k = 1 + max([v for v, _ in kept] + [0])
         entry = {"event": "kept", "agent": name, "version": k, "sha256": sha, "worked": bool(worked),
                  "at": datetime.now(timezone.utc).isoformat(), "replaced_by": replaced_by, "how": how,
-                 "agents": sorted(agents or []), "defines": _defined_names(octets)}
+                 "agents": sorted(agents or [])}
         card = _drive_read().get(name)
         if isinstance(card, dict) and card.get("sha256") == sha:
             entry["card"] = card              # it came from a card: eject brings that card's entry back
@@ -3416,12 +3394,18 @@ def drive_eject():
         sha = _file_sha(path)
         kept = sha is not None and sha != e.get("sha256")
         restored = None
+        left = []
         if sha is not None and not kept:
             with open(path, "rb") as fh:
                 card_bytes = fh.read()
-            back = [(k, v) for k, v in _kept_versions(name)          # exactly what this insertion replaced
-                    if k == e.get("replaced") and not v["restored"]
-                    and v["sha256"] != sha and os.path.exists(_past_bytes_path(v["sha256"]))]
+            replaced = [(k, v) for k, v in _kept_versions(name)      # exactly what this insertion replaced
+                        if k == e.get("replaced") and not v["restored"]
+                        and v["sha256"] != sha and os.path.exists(_past_bytes_path(v["sha256"]))]
+            # Only a version that was answering comes back: its agent names are on record, so a clash with
+            # an agent chosen since is known exactly, without running it. One that never answered stays kept.
+            back = [(k, v) for k, v in replaced if v.get("worked") is True
+                    and isinstance(v.get("agents"), list) and v["agents"]]
+            left = [(k, v) for k, v in replaced if (k, v) not in back]
             try:
                 _store_past_bytes(card_bytes)    # the card's bytes are kept too: eject loses nothing
             except OSError as err:
@@ -3435,8 +3419,7 @@ def drive_eject():
                 except Exception:
                     pass
                 here = os.path.normcase(os.path.abspath(path))
-                with open(_past_bytes_path(restored["sha256"]), "rb") as fh:
-                    wanted = set(restored.get("agents") or []) | set(_defined_names(fh.read()))
+                wanted = set(restored["agents"])
                 clash = sorted((n, os.path.basename(f)) for n, f in _AGENT_FILES.items()
                                if n in wanted
                                and os.path.normcase(os.path.abspath(f)) != here)
@@ -3463,9 +3446,13 @@ def drive_eject():
     if kept:
         return jsonify({"status": "ok", "ejected": True, "kept": True,
                         "message": f"Ejected {e.get('title') or name}. {name} was changed after it went in, so it stays."})
+    left_note = ""
+    if not kept and not restored and left:
+        left_note = (f" The version before it never loaded here, so it wasn't put back; it's kept as "
+                     f"agents/.past/{left[-1][1]['sha256']}.py if you want it.")
     return jsonify({"status": "ok", "ejected": True, "kept": False, "restored": bool(restored),
                     "message": f"Ejected {e.get('title') or name}."
-                               + (" The version before it is back." if restored else "")})
+                               + (" The version before it is back." if restored else "") + left_note})
 
 
 def _agents_snapshot(names):

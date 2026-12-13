@@ -382,13 +382,14 @@ def test_card_files_with_wrapped_base64_still_read():
 
 # ── Found by the second review; each reproduced before it was fixed ──
 
-def test_an_old_file_that_fails_only_for_a_missing_key_is_kept_and_eject_brings_it_back(client, drive, monkeypatch):
+def test_an_old_file_that_never_loaded_is_kept_and_eject_says_where(client, drive, monkeypatch):
     monkeypatch.setattr(bs, "_auto_install", lambda p: False)
     mine = AGENT.replace(b"super().__init__", b"import os; os.environ['NEEDED_KEY_X']\n        super().__init__")
     (drive / NAME).write_bytes(mine)
     assert post(client, "/agents/import", card_file(), accept=ACCEPT).get_json()["status"] == "ok"
     r = client.post("/drive/eject", json={"filename": NAME}).get_json()
-    assert r["restored"] is True and (drive / NAME).read_bytes() == mine          # the person's bytes, back
+    assert r["restored"] is False and not (drive / NAME).exists() and kept(drive, mine)   # your bytes: kept, not lost
+    assert hashlib.sha256(mine).hexdigest() in r["message"]
 
 
 def test_a_failed_insert_never_touches_files_it_did_not_make(client, drive, monkeypatch):
@@ -704,7 +705,7 @@ def test_a_card_whose_agent_was_written_on_windows_still_reads(client, drive):
     assert bs.read_card_file(as_git_does)["agents"][0]["agent"] == crlf
 
 
-def test_eject_sees_a_clash_even_for_a_version_that_never_answered(client, drive, monkeypatch):
+def test_a_version_that_never_answered_never_comes_back_over_an_agent_you_chose(client, drive, monkeypatch):
     monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
     notes = AGENT.replace(b"HelloCard", b"Notes")
     (drive / "alpha_agent.py").write_bytes(notes)
@@ -714,6 +715,17 @@ def test_eject_sees_a_clash_even_for_a_version_that_never_answered(client, drive
     assert post(client, "/agents/import", card).get_json()["status"] == "ok"
     client.delete("/agents/alpha_agent.py")
     drop_py(client, notes.replace(b"hello from a card", b"zulu"), name="zulu_agent.py")
-    r = client.post("/drive/eject", json={"filename": "mid_agent.py"})
-    assert r.status_code == 409 and "Notes is now used by zulu_agent.py" in r.get_json()["error"]
-    assert bs.load_agents()["Notes"].perform() == "zulu"
+    r = client.post("/drive/eject", json={"filename": "mid_agent.py"}).get_json()
+    assert r["restored"] is False and "never loaded here" in r["message"]
+    assert bs.load_agents()["Notes"].perform() == "zulu" and not bs._quarantine_snapshot()
+
+
+def test_a_name_that_only_appears_in_an_agents_data_never_blocks_eject(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    (drive / "weather_agent.py").write_bytes(AGENT.replace(b"HelloCard", b"Weather"))
+    planner = AGENT.replace(b"HelloCard", b"Planner").replace(b"def perform", b'TOOLS = [{"name": "Weather"}]\n\n    def perform')
+    (drive / NAME).write_bytes(planner)
+    bs.load_agents()
+    post(client, "/agents/import", card_file())
+    r = client.post("/drive/eject", json={"filename": NAME}).get_json()
+    assert r["restored"] is True and set(bs.load_agents()) >= {"Weather", "Planner"}
