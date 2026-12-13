@@ -1537,7 +1537,8 @@ _quarantine_logged = set()
 # kept in agents/.past/<sha256>.py (named by their own fingerprint, so they can never overwrite
 # anything), and agents/.versions.jsonl records the history, one line appended per event. Kept
 # versions never load or run: no file in agents/ is reserved, renamed or reinterpreted, and the tools
-# the AI sees are exactly the agent files you have. Ejecting a card puts back exactly what it replaced.
+# the AI sees are exactly the agent files you have. Ejecting a card takes out what it put in and puts
+# nothing back; it names the kept version it replaced. (A failed insert does put every file back as it was.)
 
 _agents_write_lock = threading.RLock()   # every change to agents/ files: import, insert, eject, delete
 
