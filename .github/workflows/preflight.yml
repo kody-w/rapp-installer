@@ -66,7 +66,7 @@ jobs:
       - name: PowerShell parse + PS 5.1 compatibility
         shell: pwsh
         run: |
-          $files = @('install.ps1', 'rapp_brainstem/start.ps1', 'community_rapp/install.ps1', 'deploy.ps1')
+          $files = @('install.ps1', 'rapp_brainstem/start.ps1', 'community_rapp/install.ps1', 'deploy.ps1', 'tests/test_update_decision.ps1')
           $bad = $false
           foreach ($f in $files) {
             $errs = $null
@@ -97,6 +97,21 @@ jobs:
       # (flask, requests, dotenv) and runs pytest itself.
       - name: installer test suite
         run: bash tests/test_installer.sh
+
+  # ── install.ps1's update decision, run for real under Windows PowerShell 5.1 ─
+  # The Windows twin of tests/test_update_decision.sh: the REAL install.ps1
+  # functions against local git repos (no network), one case per update path.
+  ps-update-decision:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install.ps1 update decision (Windows PowerShell 5.1, real git)
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion | Out-String | Write-Host
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_update_decision.ps1
+          exit $LASTEXITCODE
 
   # ── Real installs on fresh VMs, both platforms, fresh + upgrade ─────────────
   e2e:
