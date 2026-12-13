@@ -17,7 +17,6 @@ try {
 $BRAINSTEM_HOME = "$env:USERPROFILE\.brainstem"
 $BRAINSTEM_BIN = "$env:USERPROFILE\.local\bin"
 $REPO_URL = "https://github.com/kody-w/rapp-installer.git"
-$REMOTE_VERSION_URL = "https://raw.githubusercontent.com/kody-w/rapp-installer/main/rapp_brainstem/VERSION"
 $VENV_DIR = "$env:USERPROFILE\.brainstem\venv"
 
 # Optional version pin: `--version vX.Y.Z` (also accepts a bare 0.6.14 or the release
@@ -25,6 +24,12 @@ $VENV_DIR = "$env:USERPROFILE\.brainstem\venv"
 # RC-test a specific release on Windows, e.g.
 #   & ([scriptblock]::Create((irm https://.../install.ps1))) --version v0.6.14
 $PIN_VERSION = ""
+# Set by Get-OriginMain: the origin/main commit an unpinned install should run, or
+# git's reason when it could not be fetched. UpdateFailed: an update was due but did
+# not land, so the closing banner must not claim success.
+$script:UpdateTarget = ""
+$script:UpdateError = ""
+$script:UpdateFailed = $false
 $argList = @($args)
 for ($i = 0; $i -lt $argList.Count; $i++) {
     if ($argList[$i] -eq "--version" -and ($i + 1) -lt $argList.Count) {
@@ -41,53 +46,115 @@ function Print-Banner {
     Write-Host ""
 }
 
-function Compare-SemVer {
-    param([string]$Local, [string]$Remote)
-    $lParts = $Local.Split('.')
-    $rParts = $Remote.Split('.')
-    for ($i = 0; $i -lt [Math]::Max($lParts.Length, $rParts.Length); $i++) {
-        $lv = if ($i -lt $lParts.Length) { [int]$lParts[$i] } else { 0 }
-        $rv = if ($i -lt $rParts.Length) { [int]$rParts[$i] } else { 0 }
-        if ($rv -gt $lv) { return 1 }   # remote is newer
-        if ($rv -lt $lv) { return -1 }  # local is newer
-    }
-    return 0  # equal
+# The line of git's output that says why it failed (its first fatal:/error: line,
+# else its last non-empty line). Accepts the lines captured with 2>&1.
+function Get-GitErrorReason {
+    param($Lines)
+    $text = @($Lines | ForEach-Object { "$_" } | Where-Object { $_ -and $_.Trim() })
+    $hit = @($text | Where-Object { $_ -match '^(fatal|error):' })
+    if ($hit.Count -gt 0) { return [string]$hit[0] }
+    if ($text.Count -gt 0) { return [string]$text[$text.Count - 1] }
+    return ""
 }
 
+# Short form of a commit id for messages ("unknown" when there is none).
+function Get-ShortSha {
+    param([string]$Sha)
+    if (-not $Sha) { return "unknown" }
+    if ($Sha.Length -gt 7) { return $Sha.Substring(0, 7) }
+    return $Sha
+}
+
+# Run git in the install's checkout and return its trimmed stdout ("" on failure).
+function Get-GitValue {
+    param([string[]]$GitArgs)
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & git -C "$BRAINSTEM_HOME\src" @GitArgs 2>$null
+        if ($LASTEXITCODE -ne 0) { return "" }
+        return (@($out) -join "`n").Trim()
+    } catch {
+        return ""
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+}
+
+# Fetch this installer's main into refs/remotes/origin/main: the one commit an
+# unpinned install should run. Points origin at $REPO_URL first (as launch used to
+# on every run). Never touches HEAD, the working tree or the user's files.
+# Returns $true and sets $script:UpdateTarget, or $false and sets $script:UpdateError.
+function Get-OriginMain {
+    $script:UpdateTarget = ""
+    $script:UpdateError = ""
+    $prevEAP = $ErrorActionPreference
+    $prevPrompt = $env:GIT_TERMINAL_PROMPT
+    $ErrorActionPreference = 'Continue'
+    $env:GIT_TERMINAL_PROMPT = "0"
+    $code = 1
+    $lines = @()
+    try {
+        git -C "$BRAINSTEM_HOME\src" remote set-url origin $REPO_URL 2>&1 | Out-Null
+        $lines = @(git -C "$BRAINSTEM_HOME\src" fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" 2>&1 | ForEach-Object { "$_" })
+        $code = $LASTEXITCODE
+    } catch {
+        $lines = @("$($_.Exception.Message)")
+        $code = 1
+    } finally {
+        $ErrorActionPreference = $prevEAP
+        $env:GIT_TERMINAL_PROMPT = $prevPrompt
+    }
+    if ($code -ne 0) {
+        $reason = Get-GitErrorReason $lines
+        if (-not $reason) { $reason = "git fetch failed" }
+        $script:UpdateError = $reason
+        return $false
+    }
+    $target = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/remotes/origin/main")
+    if (-not $target) {
+        $script:UpdateError = "origin/main could not be resolved after the fetch"
+        return $false
+    }
+    $script:UpdateTarget = $target
+    return $true
+}
+
+# Decide whether an unpinned git install needs updating: by COMMIT, never by version
+# number (a number can be reused, and main can move without a bump).
+# Returns $true to run the update step, $false to launch the current install as it is.
 function Check-ForUpgrade {
     $versionFile = "$BRAINSTEM_HOME\src\rapp_brainstem\VERSION"
 
+    # No VERSION file: the checkout is broken; let the update step repair it.
     if (-not (Test-Path $versionFile)) { return $true }
 
     $localVersion = (Get-Content $versionFile -Raw).Trim()
+    $localSha = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
 
-    try {
-        $remoteVersion = (Invoke-WebRequest -Uri $REMOTE_VERSION_URL -UseBasicParsing -TimeoutSec 10).Content.Trim()
-    } catch {
-        Write-Host "  [!] Could not check remote version — upgrading anyway" -ForegroundColor Yellow
-        return $true
-    }
-
-    Write-Host "  Local version:  $localVersion" -ForegroundColor Cyan
-    Write-Host "  Remote version: $remoteVersion" -ForegroundColor Cyan
-
-    if ($localVersion -eq $remoteVersion) {
+    if (-not (Get-OriginMain)) {
         Write-Host ""
-        Write-Host "  [OK] Already up to date (v$localVersion)" -ForegroundColor Green
+        Write-Host "  [X] Could not check for updates: $($script:UpdateError)" -ForegroundColor Red
+        Write-Host "      Nothing was changed - starting your current install (v$localVersion, $(Get-ShortSha $localSha))." -ForegroundColor Red
         Write-Host ""
         return $false
     }
 
-    $cmp = Compare-SemVer -Local $localVersion -Remote $remoteVersion
-    if ($cmp -eq 1) {
-        Write-Host "  [..] Upgrade available: $localVersion -> $remoteVersion" -ForegroundColor Yellow
-        return $true
+    $remoteVersion = Get-GitValue @("show", "$($script:UpdateTarget):rapp_brainstem/VERSION")
+    if (-not $remoteVersion) { $remoteVersion = "?" }
+
+    Write-Host "  Local:  v$localVersion ($(Get-ShortSha $localSha))" -ForegroundColor Cyan
+    Write-Host "  Remote: v$remoteVersion ($(Get-ShortSha $script:UpdateTarget), origin/main)" -ForegroundColor Cyan
+
+    if ($localSha -and ($localSha -eq $script:UpdateTarget)) {
+        Write-Host ""
+        Write-Host "  [OK] Already up to date (v$localVersion, $(Get-ShortSha $localSha))" -ForegroundColor Green
+        Write-Host ""
+        return $false
     }
 
-    Write-Host ""
-    Write-Host "  [OK] Already up to date (v$localVersion)" -ForegroundColor Green
-    Write-Host ""
-    return $false
+    Write-Host "  [..] Update available: v$localVersion ($(Get-ShortSha $localSha)) -> v$remoteVersion ($(Get-ShortSha $script:UpdateTarget))" -ForegroundColor Yellow
+    return $true
 }
 
 function Install-WithWinget {
@@ -447,22 +514,41 @@ function Install-Brainstem {
         $LocalVer = "0.0.0"
         $VerFile = "$BRAINSTEM_HOME\src\rapp_brainstem\VERSION"
         if (Test-Path $VerFile) { $LocalVer = (Get-Content $VerFile -Raw).Trim() }
+        $needsUpdate = $false
+        # Unpinned installs are decided by COMMIT: HEAD against origin/main.
+        $OldHead = ""
         if ($PIN_VERSION) {
             $RemoteVer = ($PIN_VERSION -replace '^v', '')
-        } else {
-            try { $RemoteVer = (Invoke-WebRequest -Uri $REMOTE_VERSION_URL -UseBasicParsing -TimeoutSec 5).Content.Trim() } catch { $RemoteVer = "0.0.0" }
-        }
-
-        Write-Host "  Local:  v$LocalVer"
-        if ($PIN_VERSION) {
+            Write-Host "  Local:  v$LocalVer"
             Write-Host "  Target: v$RemoteVer (pinned)"
+            if ($LocalVer -eq $RemoteVer) {
+                Write-Host "  [OK] Already up to date (v$LocalVer)" -ForegroundColor Green
+            } else {
+                $needsUpdate = $true
+            }
         } else {
-            Write-Host "  Remote: v$RemoteVer"
+            $OldHead = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
+            # Check-ForUpgrade normally fetched already; fetch here if it did not.
+            $haveTarget = $true
+            if (-not $script:UpdateTarget) { $haveTarget = Get-OriginMain }
+            if (-not $haveTarget) {
+                Write-Host "  [X] Could not check for updates: $($script:UpdateError)" -ForegroundColor Red
+                Write-Host "      Nothing was changed - keeping your current install (v$LocalVer, $(Get-ShortSha $OldHead))." -ForegroundColor Red
+                $script:UpdateFailed = $true
+            } else {
+                $RemoteVer = Get-GitValue @("show", "$($script:UpdateTarget):rapp_brainstem/VERSION")
+                if (-not $RemoteVer) { $RemoteVer = "?" }
+                Write-Host "  Local:  v$LocalVer ($(Get-ShortSha $OldHead))"
+                Write-Host "  Remote: v$RemoteVer ($(Get-ShortSha $script:UpdateTarget), origin/main)"
+                if ($OldHead -and ($OldHead -eq $script:UpdateTarget) -and (Test-Path $VerFile)) {
+                    Write-Host "  [OK] Already up to date (v$LocalVer, $(Get-ShortSha $OldHead))" -ForegroundColor Green
+                } else {
+                    $needsUpdate = $true
+                }
+            }
         }
 
-        if ($LocalVer -eq $RemoteVer) {
-            Write-Host "  [OK] Already up to date (v$LocalVer)" -ForegroundColor Green
-        } else {
+        if ($needsUpdate) {
             Write-Host "  Upgrading v$LocalVer -> v$RemoteVer..."
             $Backup = "$env:TEMP\brainstem-upgrade-$(Get-Random)"
             New-Item -ItemType Directory -Force -Path $Backup | Out-Null
@@ -500,11 +586,24 @@ function Install-Brainstem {
                     git tag -l 'brainstem-v*' 'v*' 2>&1 | Sort-Object | ForEach-Object { Write-Host "    $_" }
                 }
             } else {
-                git fetch --quiet origin main 2>&1 | Out-Null
+                # The same method as always (fetch main, hard-reset to it), then VERIFY:
+                # the update only counts if HEAD is now the commit that was fetched.
+                $updateLines = @(git fetch --quiet origin main 2>&1 | ForEach-Object { "$_" })
                 $pullOk = ($LASTEXITCODE -eq 0)
                 if ($pullOk) {
-                    git reset --hard --quiet FETCH_HEAD 2>&1 | Out-Null
+                    $updateLines = @(git reset --hard --quiet FETCH_HEAD 2>&1 | ForEach-Object { "$_" })
                     $pullOk = ($LASTEXITCODE -eq 0)
+                }
+                $NewHead = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
+                $FetchedSha = Get-GitValue @("rev-parse", "--verify", "--quiet", "FETCH_HEAD")
+                if ($pullOk -and (-not $NewHead -or ($NewHead -ne $FetchedSha))) {
+                    $pullOk = $false
+                    $updateLines = @("HEAD is $(Get-ShortSha $NewHead) but origin/main is $(Get-ShortSha $FetchedSha)")
+                }
+                if (-not $pullOk) {
+                    $script:UpdateFailed = $true
+                    $UpdateReason = Get-GitErrorReason $updateLines
+                    if (-not $UpdateReason) { $UpdateReason = "git could not update the checkout" }
                 }
             }
             $ErrorActionPreference = $prevEAP
@@ -518,8 +617,15 @@ function Install-Brainstem {
                 } else {
                     Write-Host "  [OK] Framework updated" -ForegroundColor Green
                 }
-            } else {
+            } elseif ($PIN_VERSION) {
                 Write-Host "  [!] Update download failed — keeping existing files (v$LocalVer)" -ForegroundColor Yellow
+            } else {
+                Write-Host "  [X] Update failed: $UpdateReason" -ForegroundColor Red
+                if ($NewHead -and ($NewHead -eq $OldHead)) {
+                    Write-Host "      Nothing was changed - keeping your current install (v$LocalVer, $(Get-ShortSha $OldHead))." -ForegroundColor Red
+                } else {
+                    Write-Host "      The checkout is at $(Get-ShortSha $NewHead), not origin/main." -ForegroundColor Red
+                }
             }
 
             # Restore user files.
@@ -568,7 +674,9 @@ function Install-Brainstem {
             # if the pull failed the banner must not claim a successful upgrade.
             $NewVer = $LocalVer
             if (Test-Path $VerFile) { $NewVer = (Get-Content $VerFile -Raw).Trim() }
-            if ($pullOk -and $NewVer -ne $LocalVer) {
+            if ($pullOk -and -not $PIN_VERSION) {
+                Write-Host "  [OK] Upgrade complete: v$LocalVer ($(Get-ShortSha $OldHead)) -> v$NewVer ($(Get-ShortSha $NewHead))" -ForegroundColor Green
+            } elseif ($pullOk -and $NewVer -ne $LocalVer) {
                 Write-Host "  [OK] Upgrade complete: v$LocalVer -> v$NewVer" -ForegroundColor Green
             } elseif ($pullOk) {
                 Write-Host "  [OK] Already at the latest framework (v$NewVer)" -ForegroundColor Green
@@ -786,17 +894,8 @@ function Create-Env {
 }
 
 function Launch-Brainstem {
-    # Refresh from this installer's repo before launching (no-op if already current).
-    # Skip when a version is pinned — pulling main would move off the pinned tag.
-    if ((-not $PIN_VERSION) -and (Test-Path "$BRAINSTEM_HOME\src\.git")) {
-        Push-Location "$BRAINSTEM_HOME\src"
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        git remote set-url origin $REPO_URL 2>&1 | Out-Null
-        git pull --quiet origin main 2>&1 | Out-Null
-        $ErrorActionPreference = $prevEAP
-        Pop-Location
-    }
+    # Launch never changes code: updates happen only in the update step
+    # (Check-ForUpgrade + Install-Brainstem), which verifies what it installed.
 
     # Dependencies BEFORE auth: if they cannot be installed, fail now — not after
     # walking the user through a GitHub device-code authorization they can't use.
@@ -1018,7 +1117,11 @@ function Main {
 
     Write-Host ""
     Write-Host "===================================================" -ForegroundColor Cyan
-    Write-Host "  [OK] RAPP Brainstem v$installedVersion installed!" -ForegroundColor Green
+    if ($script:UpdateFailed) {
+        Write-Host "  [X] Update failed (see above) - starting RAPP Brainstem v$installedVersion as it is on disk" -ForegroundColor Red
+    } else {
+        Write-Host "  [OK] RAPP Brainstem v$installedVersion installed!" -ForegroundColor Green
+    }
     Write-Host "===================================================" -ForegroundColor Cyan
     Write-Host ""
 

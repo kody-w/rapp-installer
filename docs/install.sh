@@ -9,8 +9,13 @@ BRAINSTEM_HOME="$HOME/.brainstem"
 BRAINSTEM_BIN="$HOME/.local/bin"
 VENV_DIR="$BRAINSTEM_HOME/venv"
 REPO_URL="https://github.com/kody-w/rapp-installer.git"
-REMOTE_VERSION_URL="https://raw.githubusercontent.com/kody-w/rapp-installer/main/rapp_brainstem/VERSION"
 PIN_VERSION=""
+# Set by fetch_origin_main: the origin/main commit an unpinned install should run,
+# or git's reason when it could not be fetched. UPDATE_FAILED: an update was due
+# but did not land — the closing banner must not claim success.
+UPDATE_TARGET=""
+UPDATE_ERROR=""
+UPDATE_FAILED=false
 
 # Colors
 RED='\033[0;31m'
@@ -100,57 +105,78 @@ install_python() {
     fi
 }
 
-# Compare two semver strings. Returns 0 if $1 > $2, 1 otherwise.
-version_gt() {
-    local IFS=.
-    local i a=($1) b=($2)
-    for ((i=0; i<${#a[@]}; i++)); do
-        local va=${a[i]:-0}
-        local vb=${b[i]:-0}
-        if (( va > vb )); then return 0; fi
-        if (( va < vb )); then return 1; fi
-    done
-    return 1  # equal
+# The line of git's output that says why it failed (its first fatal:/error: line,
+# else its last non-empty line). Empty input → empty output.
+git_error_reason() {
+    local r
+    r=$(printf '%s\n' "$1" | grep -E -m1 '^(fatal|error):' || true)
+    [ -n "$r" ] || r=$(printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | tail -1 || true)
+    printf '%s' "$r"
 }
 
+# Short form of a commit id for messages ("unknown" when there is none).
+short_sha() {
+    if [ -n "$1" ]; then printf '%s' "$1" | cut -c1-7; else printf 'unknown'; fi
+}
+
+# Fetch origin's main into refs/remotes/origin/main — the one commit an unpinned
+# install should run. Never touches HEAD, the working tree or the user's files.
+# On success sets UPDATE_TARGET to that commit and returns 0; on failure sets
+# UPDATE_ERROR to git's own reason and returns 1.
+fetch_origin_main() {
+    local src="$BRAINSTEM_HOME/src" out=""
+    UPDATE_TARGET=""
+    UPDATE_ERROR=""
+    if ! out=$(GIT_TERMINAL_PROMPT=0 git -C "$src" fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" 2>&1); then
+        UPDATE_ERROR=$(git_error_reason "$out")
+        [ -n "$UPDATE_ERROR" ] || UPDATE_ERROR="git fetch failed"
+        return 1
+    fi
+    UPDATE_TARGET=$(git -C "$src" rev-parse --verify --quiet refs/remotes/origin/main 2>/dev/null) || UPDATE_TARGET=""
+    if [ -z "$UPDATE_TARGET" ]; then
+        UPDATE_ERROR="origin/main could not be resolved after the fetch"
+        return 1
+    fi
+    return 0
+}
+
+# Decide whether an unpinned git install needs updating — by COMMIT, never by
+# version number (a number can be reused, and main can move without a bump).
+# Returns 0 to run the update step, 1 to launch the current install as it is.
 check_for_upgrade() {
     local version_file="$BRAINSTEM_HOME/src/rapp_brainstem/VERSION"
 
-    # No existing install — always proceed
+    # No VERSION file — the checkout is broken; let the update step repair it.
     if [ ! -f "$version_file" ]; then
         return 0
     fi
 
-    local local_version
+    local local_version local_sha remote_version
     local_version=$(cat "$version_file" 2>/dev/null | tr -d '[:space:]')
+    local_sha=$(git -C "$BRAINSTEM_HOME/src" rev-parse --verify --quiet HEAD 2>/dev/null) || local_sha=""
 
-    # Fetch remote version
-    local remote_version
-    remote_version=$(curl -fsSL "$REMOTE_VERSION_URL" 2>/dev/null | tr -d '[:space:]') || true
-
-    if [[ -z "$remote_version" ]]; then
-        echo -e "  ${YELLOW}⚠${NC} Could not check remote version — upgrading anyway"
-        return 0
-    fi
-
-    echo -e "  Local version:  ${CYAN}${local_version}${NC}"
-    echo -e "  Remote version: ${CYAN}${remote_version}${NC}"
-
-    if [[ "$local_version" == "$remote_version" ]]; then
+    if ! fetch_origin_main; then
         echo ""
-        echo -e "  ${GREEN}✓ Already up to date (v${local_version})${NC}"
+        echo -e "  ${RED}✗ Could not check for updates: ${UPDATE_ERROR}${NC}"
+        echo -e "  ${RED}  Nothing was changed — starting your current install (v${local_version}, $(short_sha "$local_sha")).${NC}"
         echo ""
-        return 1  # no upgrade needed
+        return 1
     fi
 
-    if version_gt "$remote_version" "$local_version"; then
-        echo -e "  ${YELLOW}⬆${NC} Upgrade available: ${local_version} → ${remote_version}"
-        return 0
+    remote_version=$(git -C "$BRAINSTEM_HOME/src" show "${UPDATE_TARGET}:rapp_brainstem/VERSION" 2>/dev/null | tr -d '[:space:]') || remote_version=""
+
+    echo -e "  Local:  ${CYAN}v${local_version} ($(short_sha "$local_sha"))${NC}"
+    echo -e "  Remote: ${CYAN}v${remote_version:-?} ($(short_sha "$UPDATE_TARGET"), origin/main)${NC}"
+
+    if [ -n "$local_sha" ] && [ "$local_sha" = "$UPDATE_TARGET" ]; then
+        echo ""
+        echo -e "  ${GREEN}✓ Already up to date (v${local_version}, $(short_sha "$local_sha"))${NC}"
+        echo ""
+        return 1  # no update needed
     fi
 
-    echo -e "  ${GREEN}✓ Already up to date (v${local_version})${NC}"
-    echo ""
-    return 1
+    echo -e "  ${YELLOW}⬆${NC} Update available: v${local_version} ($(short_sha "$local_sha")) → v${remote_version:-?} ($(short_sha "$UPDATE_TARGET"))"
+    return 0
 }
 
 check_prereqs() {
@@ -290,21 +316,44 @@ install_brainstem() {
         [ -f "$LOCAL_VERSION_FILE" ] && LOCAL_VER=$(cat "$LOCAL_VERSION_FILE" 2>/dev/null || echo "0.0.0")
 
         local TARGET_VER
+        local NEEDS_UPDATE=false
+        # Unpinned installs are decided by COMMIT: HEAD against origin/main.
+        local OLD_HEAD="" TARGET_SHA=""
         if [ -n "$PIN_VERSION" ]; then
             # Strip leading 'v' for comparison (v0.6.0 → 0.6.0)
             TARGET_VER="${PIN_VERSION#v}"
+
+            echo "  Local:  v${LOCAL_VER}"
+            echo "  Target: v${TARGET_VER} (pinned)"
+
+            if [ "$LOCAL_VER" = "$TARGET_VER" ]; then
+                echo -e "  ${GREEN}✓${NC} Already on v${LOCAL_VER}"
+            else
+                NEEDS_UPDATE=true
+                echo "  Switching v${LOCAL_VER} → v${TARGET_VER}..."
+            fi
         else
-            TARGET_VER=$(curl -sf "$REMOTE_VERSION_URL" 2>/dev/null || echo "0.0.0")
+            OLD_HEAD=$(git -C "$BRAINSTEM_HOME/src" rev-parse --verify --quiet HEAD 2>/dev/null) || OLD_HEAD=""
+            # check_for_upgrade normally fetched already; fetch here if it did not.
+            if [ -z "$UPDATE_TARGET" ] && ! fetch_origin_main; then
+                echo -e "  ${RED}✗ Could not check for updates: ${UPDATE_ERROR}${NC}"
+                echo -e "  ${RED}  Nothing was changed — keeping your current install (v${LOCAL_VER}, $(short_sha "$OLD_HEAD")).${NC}"
+                UPDATE_FAILED=true
+            else
+                TARGET_SHA="$UPDATE_TARGET"
+                TARGET_VER=$(git -C "$BRAINSTEM_HOME/src" show "${TARGET_SHA}:rapp_brainstem/VERSION" 2>/dev/null | tr -d '[:space:]') || TARGET_VER=""
+                echo "  Local:  v${LOCAL_VER} ($(short_sha "$OLD_HEAD"))"
+                echo "  Target: v${TARGET_VER:-?} ($(short_sha "$TARGET_SHA"), origin/main)"
+                if [ -n "$OLD_HEAD" ] && [ "$OLD_HEAD" = "$TARGET_SHA" ] && [ -f "$LOCAL_VERSION_FILE" ]; then
+                    echo -e "  ${GREEN}✓${NC} Already up to date (v${LOCAL_VER}, $(short_sha "$OLD_HEAD"))"
+                else
+                    NEEDS_UPDATE=true
+                    echo "  Updating v${LOCAL_VER} ($(short_sha "$OLD_HEAD")) → v${TARGET_VER:-?} ($(short_sha "$TARGET_SHA"))..."
+                fi
+            fi
         fi
 
-        echo "  Local:  v${LOCAL_VER}"
-        echo "  Target: v${TARGET_VER}${PIN_VERSION:+ (pinned)}"
-
-        if [ "$LOCAL_VER" = "$TARGET_VER" ]; then
-            echo -e "  ${GREEN}✓${NC} Already on v${LOCAL_VER}"
-        else
-            echo "  Switching v${LOCAL_VER} → v${TARGET_VER}..."
-
+        if [ "$NEEDS_UPDATE" = true ]; then
             # 1. Backup user's local files (soul, custom agents, .env)
             local BACKUP="/tmp/brainstem-upgrade-$$"
             mkdir -p "$BACKUP"
@@ -321,7 +370,12 @@ install_brainstem() {
             # Guard the fetch: offline (or a black-holed github) must not abort the
             # whole script under `set -e` — we fall back to whatever is already local.
             cd "$BRAINSTEM_HOME/src"
+            # Note whether `git stash` really made a new entry, so a failed update can
+            # hand the user's tracked edits back instead of leaving them in the stash.
+            local STASH_BEFORE="" STASH_AFTER=""
+            STASH_BEFORE=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || STASH_BEFORE=""
             git stash --quiet 2>/dev/null || true
+            STASH_AFTER=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || STASH_AFTER=""
             git fetch origin --tags --quiet 2>/dev/null || true
             if [ -n "$PIN_VERSION" ]; then
                 # Resolve the pin against every tag form we ship: the documented
@@ -339,8 +393,37 @@ install_brainstem() {
                     exit 1
                 fi
             else
-                git pull --quiet 2>/dev/null || git reset --hard origin/main --quiet 2>/dev/null || echo -e "  ${YELLOW}Warning: Could not update${NC}"
-                echo -e "  ${GREEN}✓${NC} Framework updated"
+                # The same safe sequence as always: pull, else hard-reset to origin/main.
+                # Then VERIFY — the update only counts if HEAD is now origin/main.
+                local PULL_ERR="" RESET_ERR="" NEW_HEAD="" FINAL_TARGET="" REASON=""
+                if PULL_ERR=$(git pull --quiet 2>&1); then
+                    PULL_ERR=""
+                elif RESET_ERR=$(git reset --hard origin/main --quiet 2>&1); then
+                    RESET_ERR=""
+                else
+                    [ -n "$RESET_ERR" ] || RESET_ERR="git reset --hard origin/main failed"
+                fi
+                NEW_HEAD=$(git rev-parse --verify --quiet HEAD 2>/dev/null) || NEW_HEAD=""
+                FINAL_TARGET=$(git rev-parse --verify --quiet refs/remotes/origin/main 2>/dev/null) || FINAL_TARGET=""
+                if [ -n "$NEW_HEAD" ] && [ "$NEW_HEAD" = "$FINAL_TARGET" ]; then
+                    echo -e "  ${GREEN}✓${NC} Framework updated"
+                else
+                    UPDATE_FAILED=true
+                    REASON=$(git_error_reason "$RESET_ERR")
+                    [ -n "$REASON" ] || REASON=$(git_error_reason "$PULL_ERR")
+                    [ -n "$REASON" ] || REASON="HEAD is $(short_sha "$NEW_HEAD") but origin/main is $(short_sha "$FINAL_TARGET") (local commits, or not on the main branch)"
+                    echo -e "  ${RED}✗ Update failed: ${REASON}${NC}"
+                    if [ -n "$NEW_HEAD" ] && [ "$NEW_HEAD" = "$OLD_HEAD" ]; then
+                        # Nothing moved. Give back the edits the stash took, so the
+                        # install is exactly as it was (only onto a clean tree).
+                        if [ -n "$STASH_AFTER" ] && [ "$STASH_AFTER" != "$STASH_BEFORE" ] && git diff --quiet HEAD -- 2>/dev/null; then
+                            git stash pop --quiet >/dev/null 2>&1 || echo -e "  ${YELLOW}⚠${NC} Your local edits are kept in git stash (cd ~/.brainstem/src && git stash list)"
+                        fi
+                        echo -e "  ${RED}  Nothing was changed — keeping your current install (v${LOCAL_VER}, $(short_sha "$OLD_HEAD")).${NC}"
+                    else
+                        echo -e "  ${RED}  ~/.brainstem/src is at $(short_sha "$NEW_HEAD"), not origin/main ($(short_sha "$FINAL_TARGET")).${NC}"
+                    fi
+                fi
             fi
 
             # 3. Restore user's local files (merge, don't overwrite)
@@ -380,7 +463,13 @@ install_brainstem() {
 
             # 4. Clean up backup
             rm -rf "$BACKUP"
-            echo -e "  ${GREEN}✓${NC} ${PIN_VERSION:+Pinned to}${PIN_VERSION:-Upgrade complete:} v${TARGET_VER}"
+            if [ -n "$PIN_VERSION" ]; then
+                echo -e "  ${GREEN}✓${NC} Pinned to v${TARGET_VER}"
+            elif [ "$UPDATE_FAILED" != true ]; then
+                local NEW_VER
+                NEW_VER=$(cat "$LOCAL_VERSION_FILE" 2>/dev/null | tr -d '[:space:]')
+                echo -e "  ${GREEN}✓${NC} Upgrade complete: v${NEW_VER} ($(short_sha "$NEW_HEAD"))"
+            fi
         fi
     else
         echo "  Fresh install — cloning repository..."
@@ -555,11 +644,8 @@ create_env() {
 launch_brainstem() {
     export PATH="$BRAINSTEM_BIN:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
-    # Always pull latest code before launching
-    if [ -d "$BRAINSTEM_HOME/src/.git" ]; then
-        cd "$BRAINSTEM_HOME/src"
-        git pull --quiet 2>/dev/null || true
-    fi
+    # Launch never changes code: updates happen only in the update step
+    # (check_for_upgrade + install_brainstem), which verifies what it installed.
 
     local venv_python="$VENV_DIR/bin/python"
 
@@ -833,7 +919,11 @@ main() {
 
     echo ""
     echo "═══════════════════════════════════════════════════"
-    echo -e "  ${GREEN}✓ RAPP Brainstem v${installed_version} installed!${NC}"
+    if [ "$UPDATE_FAILED" = true ]; then
+        echo -e "  ${RED}✗ Update failed (see above) — starting RAPP Brainstem v${installed_version} as it is on disk${NC}"
+    else
+        echo -e "  ${GREEN}✓ RAPP Brainstem v${installed_version} installed!${NC}"
+    fi
     echo "═══════════════════════════════════════════════════"
     echo ""
 
