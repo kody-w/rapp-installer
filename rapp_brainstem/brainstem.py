@@ -3289,7 +3289,16 @@ def _drive_read():
     try:
         with open(_drive_path(), encoding="utf-8") as f:
             d = json.load(f)
-        return {k: v for k, v in d.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(d, dict) else {}
+        if not isinstance(d, dict):
+            return {}
+        out = {}
+        for k, v in d.items():               # a damaged or hand-edited entry is ignored, never acted on
+            if (isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_]+_agent\.py", k) and isinstance(v, dict)
+                    and isinstance(v.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", v["sha256"])):
+                if not isinstance(v.get("agents"), list):
+                    v = dict(v, agents=[])
+                out[k] = v
+        return out
     except (OSError, ValueError):
         return {}
 
@@ -3416,7 +3425,12 @@ def drive_eject():
                     _drive_write(d)
                     return jsonify({"error": f"Couldn't keep {fname} in agents/.past/ ({err}), so it wasn't ejected"
                                              + (f"; already out: {', '.join(out)}." if out else ".")}), 409
-                os.remove(path)
+                try:
+                    os.remove(path)
+                except OSError as err:         # locked, read-only folder, in use: this one stays in
+                    _drive_write(d)
+                    return jsonify({"error": f"Couldn't take out {fname} ({err.strerror or err}), so it wasn't ejected"
+                                             + (f"; already out: {', '.join(out)}." if out else ".")}), 409
                 prior = [v for k, v in _kept_versions(fname) if k == x.get("replaced")
                          and os.path.exists(_past_bytes_path(v["sha256"]))]
                 if prior:
@@ -3601,10 +3615,19 @@ def agents_delete(filename):
             if _LOADED_SHA.get(filepath) != hashlib.sha256(gone).hexdigest():
                 names = []
             try:
-                _keep_past_version(safe_name, gone, bool(names), None, "delete", names)
+                _store_past_bytes(gone)
             except OSError as e:
                 return jsonify({"error": f"Couldn't keep {safe_name} in agents/.past/ ({e}), so it wasn't deleted."}), 409
-            os.remove(filepath)
+            try:
+                os.remove(filepath)
+            except FileNotFoundError:
+                return jsonify({"error": "Agent not found"}), 404
+            except OSError as e:               # locked, read-only folder, in use: nothing changed
+                return jsonify({"error": f"Couldn't delete {safe_name} ({e.strerror or e}). Nothing was changed."}), 409
+            try:
+                _keep_past_version(safe_name, gone, bool(names), None, "delete", names)
+            except OSError:
+                pass                           # its bytes are kept above; only the history line is missing
             with _drive_lock:
                 d = _drive_read()
                 if d.pop(safe_name, None) is not None:

@@ -806,3 +806,59 @@ def test_two_cards_with_the_same_title_never_take_each_others_agents(client, dri
     post(client, "/agents/import", _card_of("Helper", [(n + "_agent.py", b[n]) for n in ["alpha", "beta", "gamma"]]))
     assert client.post("/drive/eject", json={"filename": "gamma_agent.py"}).get_json()["removed"] == ["gamma_agent.py"]
     assert (drive / "alpha_agent.py").exists() and (drive / "beta_agent.py").exists()
+
+
+# ── Found by the sixteenth review ──
+
+import os
+
+
+def _locked(monkeypatch, *names):
+    real, locked = os.remove, set(names)
+    def remove(path, *a, **k):
+        if os.path.basename(path) in locked:
+            raise PermissionError(1, "Operation not permitted", path)
+        return real(path, *a, **k)
+    monkeypatch.setattr(bs.os, "remove", remove)
+    return locked
+
+
+def test_a_locked_card_file_stops_eject_cleanly_and_a_retry_finishes(client, drive, monkeypatch):
+    monkeypatch.setattr(bs, "card_reviewed", lambda sha: True)
+    post(client, "/agents/import", _two_agent_card(AGENT.replace(b"HelloCard", b"Alpha"), AGENT.replace(b"HelloCard", b"Beta")))
+    locked = _locked(monkeypatch, "beta_agent.py")
+    r = client.post("/drive/eject", json={"filename": "alpha_agent.py"})
+    assert r.status_code == 409 and "beta_agent.py" in r.get_json()["error"] and "already out: alpha_agent.py" in r.get_json()["error"]
+    assert [c["filename"] for c in client.get("/drive").get_json()["cards"]] == ["beta_agent.py"]
+    locked.clear()                                                     # unlocked
+    assert client.post("/drive/eject", json={"filename": "beta_agent.py"}).get_json()["removed"] == ["beta_agent.py"]
+    assert client.get("/drive").get_json()["cards"] == []
+
+
+def test_a_locked_agent_file_is_a_409_on_delete_and_writes_no_history(client, drive, monkeypatch):
+    (drive / NAME).write_bytes(AGENT)
+    locked = _locked(monkeypatch, NAME)
+    for _ in range(2):
+        r = client.delete(f"/agents/{NAME}")
+        assert r.status_code == 409 and "Nothing was changed" in r.get_json()["error"]
+    assert (drive / NAME).exists() and not (drive / ".versions.jsonl").exists()
+    locked.clear()
+    assert client.delete(f"/agents/{NAME}").get_json()["status"] == "ok"
+    assert [(e["event"], e["version"]) for e in history(drive)] == [("kept", 1)]
+
+
+def test_a_hand_edited_drive_file_is_never_acted_on(client, drive, tmp_path):
+    outside = tmp_path / "outside_agent.py"
+    outside.write_bytes(AGENT)
+    sha = hashlib.sha256(AGENT).hexdigest()
+    (drive / "alpha_agent.py").write_bytes(AGENT)
+    (drive / ".drive.json").write_text(json.dumps({
+        "../" + outside.name: {"sha256": sha, "insertion": "x"},
+        "alpha_agent.py": {"sha256": sha, "insertion": "x", "agents": "not a list"},
+        "a\u0000_agent.py": {"sha256": sha},
+        "beta_agent.py": {},
+    }))
+    assert client.get("/drive").status_code == 200
+    assert [c["filename"] for c in client.get("/drive").get_json()["cards"]] == ["alpha_agent.py"]
+    assert client.post("/drive/eject", json={"filename": "alpha_agent.py"}).get_json()["removed"] == ["alpha_agent.py"]
+    assert outside.exists()
