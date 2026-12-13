@@ -1302,9 +1302,38 @@ function Create-Env {
     }
 }
 
+# The port the server will bind, resolved the way brainstem.py does it: PORT from
+# the environment when it is set (python-dotenv never overrides the environment),
+# else the last PORT= line in rapp_brainstem\.env, else 7071. Anything that is
+# not a number gives 7071, as brainstem.py does. Every localhost URL the
+# installer shows uses this, so a hint never names a port the server is not on.
+function Get-BrainstemPort {
+    $raw = ""
+    $envFile = "$BRAINSTEM_HOME\src\rapp_brainstem\.env"
+    if (Test-Path env:PORT) {
+        $raw = "$env:PORT"
+    } elseif (Test-Path -LiteralPath $envFile) {
+        foreach ($line in @(Get-Content -LiteralPath $envFile -ErrorAction SilentlyContinue)) {
+            $l = ($line -replace '^\s*export\s+', '')
+            if ($l -match '^\s*PORT\s*=\s*(.*)$') {
+                $v = $Matches[1]
+                if ($v -match '^"([^"]*)"' -or $v -match "^'([^']*)'") { $v = $Matches[1] }
+                else { $v = ($v -replace '\s+#.*$', '') }
+                $raw = $v
+            }
+        }
+    }
+    $raw = ("$raw" -replace '\s', '')
+    if ($raw -match '^[0-9]{1,5}$') { return [string]([int]$raw) }
+    return "7071"
+}
+
 function Launch-Brainstem {
     # Launch never changes code: updates happen only in the update step
     # (Check-ForUpgrade + Install-Brainstem), which verifies what it installed.
+
+    # The address the server will really be on (PORT, else .env, else 7071).
+    $baseUrl = "http://localhost:$(Get-BrainstemPort)"
 
     # Dependencies BEFORE auth: if they cannot be installed, fail now — not after
     # walking the user through a GitHub device-code authorization they can't use.
@@ -1368,7 +1397,7 @@ function Launch-Brainstem {
             $verifyUri = $deviceResp.verification_uri
 
             if (-not $userCode -or -not $deviceCode) {
-                Write-Host "  [!] Could not start auth — sign in at http://localhost:7071/login" -ForegroundColor Yellow
+                Write-Host "  [!] Could not start auth — sign in at $baseUrl/login" -ForegroundColor Yellow
             } else {
                 Write-Host "  ┌─────────────────────────────────────────┐"
                 Write-Host "  │  Your code: " -NoNewline; Write-Host $userCode -ForegroundColor Cyan -NoNewline; Write-Host "                  │"
@@ -1423,7 +1452,7 @@ function Launch-Brainstem {
 
                         $error_code = $pollResp.error
                         if ($error_code -eq "expired_token") {
-                            Write-Host "  [!] Auth timed out — sign in at http://localhost:7071/login" -ForegroundColor Yellow
+                            Write-Host "  [!] Auth timed out — sign in at $baseUrl/login" -ForegroundColor Yellow
                             break
                         }
                         if ($error_code -ne "authorization_pending" -and $error_code -ne "slow_down" -and $error_code) {
@@ -1434,7 +1463,7 @@ function Launch-Brainstem {
                 }
             }
         } catch {
-            Write-Host "  [!] Could not start auth — sign in at http://localhost:7071/login" -ForegroundColor Yellow
+            Write-Host "  [!] Could not start auth — sign in at $baseUrl/login" -ForegroundColor Yellow
         }
     }
 
@@ -1466,16 +1495,17 @@ function Launch-Brainstem {
     # Open the browser once the server actually answers (#14) — a fixed delay
     # races cold startups and lands the user on a dead-port error page. Poll
     # /health, then open; after 60s open anyway so the user still gets the tab.
-    Start-Job -ScriptBlock {
+    Start-Job -ArgumentList $baseUrl -ScriptBlock {
+        param([string]$Url)
         for ($i = 0; $i -lt 60; $i++) {
             try {
-                Invoke-WebRequest -Uri "http://localhost:7071/health" -UseBasicParsing -TimeoutSec 1 | Out-Null
+                Invoke-WebRequest -Uri "$Url/health" -UseBasicParsing -TimeoutSec 1 | Out-Null
                 break
             } catch {
                 Start-Sleep -Seconds 1
             }
         }
-        Start-Process "http://localhost:7071"
+        Start-Process $Url
     } | Out-Null
 
     $py = Resolve-RunPython

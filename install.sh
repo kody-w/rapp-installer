@@ -132,6 +132,35 @@ git_error_reason() {
         }'
 }
 
+# The port the server will bind, resolved the way brainstem.py does it: PORT from
+# the environment when it is set (python-dotenv never overrides the environment),
+# else the last PORT= line in rapp_brainstem/.env, else 7071. Anything that is
+# not a number gives 7071, as brainstem.py does. Every localhost URL the
+# installer shows uses this, so a hint never names a port the server is not on.
+brainstem_port() {
+    local raw="" env_file="$BRAINSTEM_HOME/src/rapp_brainstem/.env"
+    if [ -n "${PORT+set}" ]; then
+        raw="$PORT"
+    elif [ -f "$env_file" ]; then
+        raw=$(awk -v q="'" '
+            { sub(/\r$/, ""); sub(/^[ \t]*export[ \t]+/, "") }
+            /^[ \t]*PORT[ \t]*=/ {
+                v = $0; sub(/^[^=]*=[ \t]*/, "", v)
+                if (substr(v, 1, 1) == "\"" || substr(v, 1, 1) == q) {
+                    c = substr(v, 1, 1); v = substr(v, 2); i = index(v, c); if (i) v = substr(v, 1, i - 1)
+                } else sub(/[ \t]+#.*$/, "", v)
+                val = v; found = 1
+            }
+            END { if (found) printf "%s", val }' "$env_file" 2>/dev/null) || raw=""
+    fi
+    raw=$(printf '%s' "$raw" | tr -d '[:space:]')
+    if [[ "$raw" =~ ^[0-9]{1,5}$ ]]; then
+        printf '%d' "$((10#$raw))"
+    else
+        printf '7071'
+    fi
+}
+
 # Short form of a commit id for messages ("unknown" when there is none).
 short_sha() {
     if [ -n "$1" ]; then printf '%s' "$1" | cut -c1-7; else printf 'unknown'; fi
@@ -981,6 +1010,9 @@ launch_brainstem() {
     # (check_for_upgrade + install_brainstem), which verifies what it installed.
 
     local venv_python="$VENV_DIR/bin/python"
+    # The address the server will really be on (PORT, else .env, else 7071).
+    local base_url
+    base_url="http://localhost:$(brainstem_port)"
 
     # Ensure venv exists (handles edge case where only launch is called)
     if [ ! -x "$venv_python" ]; then
@@ -1066,7 +1098,7 @@ except: pass
         verify_uri=$(echo "$device_resp" | "$venv_python" -c "import sys,json; print(json.load(sys.stdin)['verification_uri'])" 2>/dev/null)
 
         if [[ -z "$user_code" || -z "$device_code" ]]; then
-            echo -e "  ${YELLOW}!${NC} Could not start auth — you can sign in at http://localhost:7071/login"
+            echo -e "  ${YELLOW}!${NC} Could not start auth — you can sign in at ${base_url}/login"
         else
             echo "  ┌─────────────────────────────────────────┐"
             echo -e "  │  Your code: ${CYAN}${user_code}${NC}                  │"
@@ -1131,12 +1163,12 @@ with open(sys.argv[2], 'w') as f: json.dump(out, f)
                 fi
 
                 if [[ "$error" == "expired_token" ]]; then
-                    echo -e "  ${YELLOW}!${NC} Auth timed out — sign in at http://localhost:7071/login"
+                    echo -e "  ${YELLOW}!${NC} Auth timed out — sign in at ${base_url}/login"
                     break
                 fi
 
                 if [[ "$error" != "authorization_pending" && "$error" != "slow_down" && -n "$error" ]]; then
-                    echo -e "  ${YELLOW}!${NC} Auth error: $error — sign in at http://localhost:7071/login"
+                    echo -e "  ${YELLOW}!${NC} Auth error: $error — sign in at ${base_url}/login"
                     break
                 fi
             done
@@ -1166,12 +1198,12 @@ with open(sys.argv[2], 'w') as f: json.dump(out, f)
     # the user still gets the tab (with the URL bar filled in) on a slow start.
     (
         for _ in $(seq 1 60); do
-            if curl -sf -o /dev/null --max-time 1 "http://localhost:7071/health" 2>/dev/null; then
+            if curl -sf -o /dev/null --max-time 1 "${base_url}/health" 2>/dev/null; then
                 break
             fi
             sleep 1
         done
-        open "http://localhost:7071" 2>/dev/null || xdg-open "http://localhost:7071" 2>/dev/null || true
+        open "$base_url" 2>/dev/null || xdg-open "$base_url" 2>/dev/null || true
     ) &
 
     # Final dep safety net — if somehow we got here without deps, fix it
