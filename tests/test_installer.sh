@@ -60,6 +60,28 @@ fi
 
 echo ""
 
+# ── update decision: by commit, truthful on failure (real git, offline) ───────
+
+echo "--- update decision (real git, offline) ---"
+if bash "$REPO_ROOT/tests/test_update_decision.sh"; then
+    pass "updates are decided by commit and never claim success they did not get"
+else
+    fail "update decision regression failed"
+fi
+
+echo ""
+
+# ── VERSION only goes up and is never reused ──────────────────────────────────
+
+echo "--- VERSION only goes up ---"
+if bash "$REPO_ROOT/tests/test_version_monotonic.sh"; then
+    pass "VERSION is above every released and burned number"
+else
+    fail "VERSION goes down or reuses a released number"
+fi
+
+echo ""
+
 # ── install.ps1 tests ────────────────────────────────────────────────────────
 
 echo "--- install.ps1 ---"

@@ -34,6 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # tags + origin/main: test_version_monotonic.sh compares VERSION with every release
 
       - name: bash syntax
         run: |
@@ -43,6 +45,8 @@ jobs:
           bash -n rapp_brainstem/start.sh
           bash -n tests/test_installer.sh
           bash -n tests/preflight_local.sh
+          bash -n tests/test_update_decision.sh
+          bash -n tests/test_version_monotonic.sh
 
       # GitHub Pages serves /docs, so the ADVERTISED one-liners pull the docs/
       # mirrors, not the root installers. A release that touches an installer
