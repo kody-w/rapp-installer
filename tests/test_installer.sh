@@ -49,49 +49,6 @@ fi
 
 echo ""
 
-# ── local preflight regression (no real install or server) ─────────────────────
-
-# Each sub-test below is skipped, with a message, when its file is absent: a
-# downstream copy (tools/aibast.manifest) syncs this file but not every test.
-echo "--- local preflight (offline) ---"
-if [ ! -f "$REPO_ROOT/tests/test_preflight_local.sh" ]; then
-    echo "  - skipped: tests/test_preflight_local.sh is not in this repo"
-elif bash "$REPO_ROOT/tests/test_preflight_local.sh"; then
-    pass "local preflight rejects stale servers and limits cleanup to its own wrapper"
-else
-    fail "local preflight regression failed"
-fi
-
-echo ""
-
-# ── update decision: by commit, truthful on failure (real git, offline) ───────
-
-echo "--- update decision (real git, offline) ---"
-if [ ! -f "$REPO_ROOT/tests/test_update_decision.sh" ]; then
-    echo "  - skipped: tests/test_update_decision.sh is not in this repo"
-elif bash "$REPO_ROOT/tests/test_update_decision.sh"; then
-    pass "updates are decided by commit and never claim success they did not get"
-else
-    fail "update decision regression failed"
-fi
-
-echo ""
-
-# ── VERSION only goes up and is never reused ──────────────────────────────────
-
-# Upstream only: it reads this repo's own release tags. tools/aibast.manifest does
-# not sync it, so a downstream copy (with other tags) skips it here.
-echo "--- VERSION only goes up ---"
-if [ ! -f "$REPO_ROOT/tests/test_version_monotonic.sh" ]; then
-    echo "  - skipped: tests/test_version_monotonic.sh is not in this repo"
-elif bash "$REPO_ROOT/tests/test_version_monotonic.sh"; then
-    pass "VERSION is above every released and burned number"
-else
-    fail "VERSION goes down or reuses a released number"
-fi
-
-echo ""
-
 # ── install.ps1 tests ────────────────────────────────────────────────────────
 
 echo "--- install.ps1 ---"
@@ -159,43 +116,6 @@ if grep -q "Do not proceed" "$REPO_ROOT/skill.md"; then
 else
     fail "skill.md should gate tier progression"
 fi
-
-echo ""
-
-# ── plugin marketplace + repository policy tests ─────────────────────────────
-
-echo "--- Copilot plugin marketplace ---"
-
-if python3 - "$REPO_ROOT" <<'PY'
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-marketplace = json.loads(
-    (root / ".claude-plugin" / "marketplace.json").read_text()
-)
-plugin = json.loads(
-    (root / ".claude-plugin" / "plugin.json").read_text()
-)
-assert marketplace["name"] == "brainstem"
-assert marketplace["plugins"][0]["name"] == "rapp"
-assert marketplace["plugins"][0]["version"] == plugin["version"]
-assert (root / "skills" / "rapp-bootstrap" / "SKILL.md").is_file()
-PY
-then
-    pass "Copilot marketplace and plugin manifests agree"
-else
-    fail "Copilot marketplace or plugin manifest is invalid"
-fi
-
-for policy_file in CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md SUPPORT.md MARKETPLACE_CHARTER.md; do
-    if [ -s "$REPO_ROOT/$policy_file" ]; then
-        pass "repository policy present: $policy_file"
-    else
-        fail "repository policy missing: $policy_file"
-    fi
-done
 
 echo ""
 

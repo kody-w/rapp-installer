@@ -23,76 +23,10 @@ Every stage runs the **real, unmodified installers** — the same bytes users ru
 against the candidate branch masquerading as `main` (a local bare repo + a
 `git url.insteadOf` rewrite). The sacred one-liners are never edited for testing.
 
-## 0. Version and update rules
-
-These four rules exist because version numbers were reused and releases went
-untagged (0.6.17–0.6.19), and installers that compared numbers could not tell.
-
-1. **Numbers only go up.** `rapp_brainstem/VERSION` must be strictly greater than
-   every number ever released: every version tag (its name and the VERSION in its
-   tree), every VERSION `main` has ever carried, and the burned numbers below. A
-   number is used once, for one set of bytes. Burned numbers (released without a
-   tag, or otherwise taken) — never use them again:
-
-   | Number | Why it is burned |
-   |--------|------------------|
-   | 0.6.17 | reached `main` untagged, then `main` was reverted to 0.6.16 |
-   | 0.6.18 | reached `main` untagged, then `main` was reverted to 0.6.16 |
-   | 0.6.19 | reached `main` untagged, then `main` was reverted to 0.6.16 |
-   | 1.0.0  | the tag `v1.0.0` already exists and marks a 0.6.0 tree |
-
-   `tests/test_version_monotonic.sh` enforces this (it runs inside
-   `tests/test_installer.sh`, locally and in CI). The only allowed equality is the
-   release itself: HEAD is the tagged commit, or HEAD is `origin/main`. So a branch
-   must carry its new number **before it is pushed** — bump VERSION in the
-   branch's first commit (step 1); CI refuses a branch whose VERSION is not above
-   `main`'s. When you burn a number, add it to `BURNED` in that test and to the
-   table above (1.0.0 is held there by `MISNAMED_TAGS` instead: it can never be
-   used, but it need not be exceeded).
-2. **Every release is tagged `vX.Y.Z` on the release merge commit** — the commit on
-   `main` whose VERSION is X.Y.Z (step 6). The same commit also gets
-   `brainstem-vX.Y.Z`, the form the aibast channel (step 9) and existing `--version`
-   pins resolve. Tags are never moved or deleted.
-3. **Updates are decided by commit, not by number.** An unpinned install fetches
-   `origin/main` and compares it with its own HEAD: the same commit means "already up
-   to date"; a HEAD that is a strict ancestor of `origin/main` is updated —
-   whatever the VERSION files say. VERSION is only shown in messages. So **anything
-   merged to `main` reaches every install that is behind `main` on its next run**,
-   bumped or not; that is why rule 1 is enforced.
-   An install with commits of its own that aren't on `main` (ahead of it, or
-   diverged), or with no history in common with `main`, is **not updated**: it is
-   left exactly as it is, the installer says so in one line, and it starts as it is.
-   An update is a fast-forward only — `git merge --ff-only`, or `git checkout -B main`
-   for a detached (formerly pinned) HEAD; if that local `main` has commits of its
-   own, only HEAD moves. Never `git pull` (it obeys `pull.rebase`), never a reset
-   onto the target, so no commit of the user's is ever dropped. Edits to tracked
-   files are stashed only if there are any and popped back; if any of them clashes
-   with the update, none is re-applied (the tree is the release's), and the
-   installer says so and that all of them are in `git stash`. A file of the
-   user's own (untracked or ignored) at a path the target adds — say an agent with
-   the name of one the release now ships — is moved aside before the fast-forward
-   and put back over the shipped copy afterwards, and the installer names it (the
-   release's copy stays in git). So an update keeps the user's changes to shipped
-   files, including a shipped agent they replaced or deleted, unless one of them
-   clashes; then every one of them is left in `git stash` and the release's copies
-   are used. Paths git tracks (ignoring case on a case-insensitive filesystem, so a
-   case-only rename stays git's) are never set aside.
-   An update only reports success when HEAD then equals `origin/main`. A failed
-   fetch or update is printed in red with git's reason and is never reported as
-   success. When a step fails, the installer puts the checkout back (HEAD, branch,
-   tracked edits, stash) and checks it before printing "Nothing was changed"; if it
-   cannot, it says what state the checkout is in and whether the edits are in
-   `git stash`. `--version vX.Y.Z` pins still check out the tag, as before.
-4. **Code changes only in the update step.** Launch never pulls or fetches. The
-   installers change `~/.brainstem/src` in one place (`check_for_upgrade` +
-   `install_brainstem` in `install.sh`; `Check-ForUpgrade` + `Install-Brainstem` in
-   `install.ps1`), and that place verifies what it installed.
-
 ## 1. Branch
 
 ```bash
 git checkout -b fix/whatever origin/main
-echo X.Y.Z > rapp_brainstem/VERSION   # the next unused number (rule 1), first commit
 ```
 
 Never commit to `main`. Never push to `main` except the release merge (step 6).
@@ -104,27 +38,6 @@ cd rapp_brainstem
 ~/.brainstem/venv/bin/python -m pytest tests/ -q
 bash -n ../install.sh && bash ../tests/test_installer.sh
 ```
-
-The installer test suite also runs `test_version_monotonic.sh` (rule 1) and
-`test_update_decision.sh`, which drives the real `install.sh` update step against
-local git repos, run the way users run it (no `-u`, no pipefail): same commit (no
-update), a new commit with the same VERSION (updates), local commits ahead,
-diverged, or with no common history (untouched), `pull.rebase=true` (still a pure
-fast-forward), edits that clash with the update (kept in the stash, said so), an
-untracked agent the release now ships (updated, the user's copy kept and named;
-put back exactly when the update fails), a failed fetch, a failed or part-way
-update (red error, install put back and checked), a restore that itself fails
-(said so), offline with VERSION missing, and pins. It also checks statically that
-`install.ps1` uses an ancestor check and a fast-forward and never resets onto
-`origin/main`. `install.ps1` itself is run by `tests/test_update_decision.ps1`,
-the Windows twin of the same update paths, under Windows PowerShell 5.1 in CI
-(the `ps-update-decision` job); it cannot run on macOS or Linux.
-
-The installer test suite includes `test_preflight_local.sh`, an offline regression:
-installer launch, port binding, HTTP responses, process liveness, and signals are
-stubbed. It does not install anything, open a listener, use real auth, or signal
-host processes. Run it alone from the repo root with
-`bash tests/test_preflight_local.sh`.
 
 If you touched a `.ps1`, parse it (any pwsh, or let CI's PS 5.1 analyzer catch it):
 
@@ -141,29 +54,14 @@ bash tests/preflight_local.sh upgrade --auth   # + a REAL authenticated /chat ro
 ```
 
 This installs the current checkout through the real `install.sh` inside a throwaway
-`$HOME` in `/tmp`, on a per-run free IPv4 loopback port. Set `PREFLIGHT_PORT=7091`
-to request a specific port; an invalid or occupied port fails **before** sandbox
-setup or installation. Probes use `127.0.0.1` directly and bypass HTTP proxies.
-The installer's `lsof` is shimmed out inside the sandbox, and git's global config
-is pinned to a sandbox file rather than your real HOME or XDG config.
-
-An empty installer log or a dead installer wrapper fails preflight, even if a
-stale server answers `/health`. The exact launched wrapper must still be a running
-child before and after a successful health probe, and before the final result.
-The PTY wrapper flushes each log write so buffered output is not mistaken for an
-empty installer log.
+`$HOME` in `/tmp`, on port 7091. It cannot touch your real `~/.brainstem` and cannot
+kill a server on 7071 (the installer's `lsof` is shimmed out inside the sandbox).
 It asserts: server boots, `/health` reports the candidate version and bundled agents,
 the web UI serves, `/chat` fails as JSON (never a crash), and — in `upgrade` — that a
 custom agent, an edited `soul.md`, and an edited `.env` all **survive the upgrade**.
 
 `--auth` copies your real Copilot token into the sandbox for one true end-to-end
 `/chat` answer. The token never leaves the sandbox; the sandbox is disposable.
-
-Cleanup signals only the still-tracked installer wrapper; it never finds or kills
-a process by port. If the wrapper exits or a descendant detaches, preflight cannot
-portably prove ownership of the orphan and leaves it alone. Inspect retained logs
-and stop only processes you can independently identify. The free-port check
-releases its socket before launch, so it is not an atomic port reservation.
 
 ## 4. Push the branch → CI preflight (~10 minutes, 7 real machines)
 
@@ -193,9 +91,8 @@ again. `main` was never at risk.
 For risky changes, before merging:
 
 - Drive the candidate's web UI by hand. `bash tests/preflight_local.sh fresh` keeps
-  the sandbox **files** on disk (its path is printed at the end) and signals its
-  tracked installer wrapper on exit. After confirming the requested port is free,
-  relaunch the sandbox server, then click around:
+  the sandbox **files** on disk (its path is printed at the end) but stops the
+  server on exit — relaunch it, then click around:
 
   ```bash
   S=/tmp/brainstem-preflight-XXXXXX/home   # printed by the preflight run
@@ -208,29 +105,25 @@ For risky changes, before merging:
 ## 6. Release (the only push to main)
 
 ```bash
-VERSION=X.Y.Z   # already in rapp_brainstem/VERSION since the branch's first commit (rule 1)
-test "$(cat rapp_brainstem/VERSION)" = "$VERSION"
+VERSION=X.Y.Z   # bump rapp_brainstem/VERSION in a release commit on the branch
+echo "$VERSION" > rapp_brainstem/VERSION
 cp install.sh docs/install.sh              # GitHub Pages serves docs/ — the advertised
 cp install.ps1 docs/install.ps1            # one-liners pull THESE mirrors, so a release
 cp install.cmd docs/install.cmd            # touching an installer must sync them
 cp install.command docs/install.command
-git commit -am "release: v$VERSION"        # skip if the mirrors were already in sync
+git commit -am "release: v$VERSION"
 git push                                   # CI preflight runs once more on the final bytes
 
 git checkout main && git pull origin main
 git merge --no-ff fix/whatever -m "release: v$VERSION"
-git tag "v$VERSION"                        # on the merge commit (rule 2)
-git tag "brainstem-v$VERSION"              # same commit; the aibast channel and pins use it
-bash tests/test_version_monotonic.sh       # HEAD is now the tagged release: rule 1 must pass
-git push origin main "v$VERSION" "brainstem-v$VERSION"
+git tag "brainstem-v$VERSION"              # tags are immutable rollback points
+git push origin main --tags
 ```
 
 Rules:
-- `rapp_brainstem/VERSION` is above every released number (rule 1). Installed
-  machines do NOT use it to decide: they update whenever their commit is behind
-  `origin/main` (rule 3). The number is what users and `/health` see.
-- Every release gets a `vX.Y.Z` tag and a `brainstem-vX.Y.Z` tag, both on the
-  release merge commit (rule 2). Tags are never moved or deleted.
+- The release commit bumps `rapp_brainstem/VERSION` — installed machines discover
+  the upgrade by comparing this file.
+- Every release gets a `brainstem-vX.Y.Z` tag. Tags are never moved or deleted.
 - Merge only a branch whose **final commit** passed the full preflight.
 - The advertised one-liner (`kody-w.github.io/rapp-installer/install.sh`) is GitHub
   Pages serving `docs/install.sh` — a byte-for-byte mirror of the root installer.
@@ -257,23 +150,15 @@ curl -fsSL https://raw.githubusercontent.com/kody-w/rapp-installer/main/rapp_bra
 
 Two independent levers, use either or both:
 
-**Roll main back (fixes all future installs/upgrades):** a rollback is a new
-release. Revert, give it the next unused number (rule 1), tag it (rule 2):
+**Roll main back (fixes all future installs/upgrades):**
 
 ```bash
-git checkout -b revert/vX.Y.Z origin/main
-git revert -m 1 <merge-commit>
-echo X.Y.Z+1 > rapp_brainstem/VERSION   # never the old number: 0.6.17–0.6.19 were burned that way
-git commit -am "release: vX.Y.Z+1 — revert vX.Y.Z"
-# then steps 2–6 as for any release (preflight, merge, tag vX.Y.Z+1 + brainstem-vX.Y.Z+1)
+git checkout main
+git revert -m 1 <merge-commit>     # or: git reset --hard brainstem-vPREV && git push --force-with-lease
+git push origin main
 ```
 
-Never rewind `main` (`git reset` + force-push). Installs follow `main` by commit
-(rule 3): a revert moves `main` forward, so every install takes it on its next
-run. Both installers update by fast-forward only, which never moves an install
-backwards: an install that already has the newer commit is ahead of a rewound
-`main`, so it is not updated (the installer says it has commits that aren't on
-main) and keeps the bad code.
+Prefer `revert` — history stays honest and no force-push is needed.
 
 **Pin an affected user to a known-good version (fixes one machine now):**
 

@@ -20,7 +20,7 @@ if %ERRORLEVEL% neq 0 (
 )
 
 echo.
-echo   Installer finished (see its messages above).
+echo   Installation complete!
 echo   Open a new terminal and run: brainstem
 echo.
 pause

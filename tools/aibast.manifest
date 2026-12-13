@@ -28,10 +28,6 @@ verbatim release-notes.html
 verbatim skill.md
 verbatim tests/preflight_local.sh
 verbatim tests/test_installer.sh
-# test_installer.sh calls this; it needs only install.sh/install.ps1 and git.
-# (tests/test_version_monotonic.sh is upstream-only: it reads this repo's release
-# tags, and test_installer.sh skips it when absent.)
-verbatim tests/test_update_decision.sh
 binary   MSFTAIBASMultiAgentCopilot_1_0_0_5.zip
 
 # ---- Pages mirrors: regenerated from the just-synced roots, never hand-edited ----

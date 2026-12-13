@@ -79,7 +79,7 @@ Each tier is self-contained. Users advance when they choose to.
 **Promotion path:**
 1. Commit to feature branch (where active development happens)
 2. When ready to release, merge to `main` with a `release: vX.Y.Z` commit
-3. Bump `rapp_brainstem/VERSION` to the next unused number in the branch's first commit (numbers only go up; never reuse one), and tag the release merge commit `vX.Y.Z` — see RELEASING.md §0. Installers update by commit, not by number.
+3. Bump `rapp_brainstem/VERSION` as part of the release commit
 
 **Do not push directly to `main`** except via a merge at release time. The one-liner install is sacred — `main` must always be in a working state.
 
