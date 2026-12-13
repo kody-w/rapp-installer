@@ -3342,7 +3342,7 @@ def _drive_played(agent_name):
 
 def agent_pointers(names, agents):
     """[{name, file, sha256}] for the agents that answered this chat: the file and the fingerprint of the
-    bytes that actually ran (a past version points at agents/.past/<sha256>.py), never a path."""
+    bytes that actually ran, never a path. (Past versions in agents/.past/ never load, so never answer.)"""
     out, seen = [], set()
     for n in names:
         p = getattr(agents.get(n), "_rapp_pointer", None) if n else None

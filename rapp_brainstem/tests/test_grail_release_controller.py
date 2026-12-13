@@ -54,6 +54,11 @@ def test_a_dirty_tree_is_refused_and_never_ready(repo):
     assert agent().perform(action="ready", repo=str(repo)).startswith("Not ready: the tree has uncommitted")
 
 
+def test_an_untracked_file_makes_the_tree_dirty_too(repo):
+    (repo / "conftest.py").write_text("# changes what pytest runs\n")
+    assert agent().perform(action="run", repo=str(repo), ring="candidate").startswith("Refused: the tree has uncommitted")
+
+
 def test_candidate_refuses_main_and_burned_or_lower_numbers(repo):
     (repo / "rapp_brainstem" / "VERSION").write_text("0.6.19\n")
     sh(repo, "git", "commit", "-q", "-am", "burned")
@@ -112,6 +117,12 @@ def test_review_needs_a_report_naming_this_commit_with_a_ready_verdict(repo, tmp
     assert "RED" in a.perform(action="run", repo=str(repo), ring="review", review_report=str(rep))
     rep.write_text(f"Review of {sha[:7]}\n**Verdict: ready, as far as the eject rule goes.**\n")
     assert "qualified verdict" in a.perform(action="run", repo=str(repo), ring="review", review_report=str(rep))
+    for qualified in ("ready when the eject bug is fixed", "ready unless CI fails", "ready pending one fix",
+                      "ready (3 confirmed bugs below)", "mostly ready", "ready-ish"):
+        rep.write_text(f"Review of {sha[:7]}\nVerdict: {qualified}\n")
+        assert "qualified verdict" in a.perform(action="run", repo=str(repo), ring="review", review_report=str(rep)), qualified
+    rep.write_text(f"Review of {sha[:7]}\nVerdict: ready ({sha[:7]})\n")
+    assert "GREEN" in a.perform(action="run", repo=str(repo), ring="review", review_report=str(rep))
     rep.write_text(f"Review of {sha[:7]}\n## Verdict: ready to ship\n")
     assert "GREEN" in a.perform(action="run", repo=str(repo), ring="review", review_report=str(rep))
 

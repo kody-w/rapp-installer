@@ -6,7 +6,8 @@ not advice. It was written from the steps that passed by hand for v0.6.20 (rapp-
 The rings, in order, each for ONE exact commit:
 
     candidate   the tree is committed and clean, not on main, and VERSION is above every released or burned number
-    local       the kernel test suite, the long random-sequence stress run, and `bash -n` on every installer
+    local       the kernel test suite, the long random-sequence stress run, `bash -n` on every shell installer
+                and test script, and tests/test_installer.sh (PowerShell is parsed by CI's static job)
     ring0       the real installer in a sandbox: a fresh install and an upgrade of this checkout
     ring2       real upgrades from each released baseline to this candidate
     cards       real RAR agent cards insert and answer in a fresh Brainstem
@@ -137,7 +138,7 @@ class GrailReleaseAgent(BasicAgent):
 
     def _head(self, repo):
         sha = _git(repo, "rev-parse", "HEAD")
-        dirty = _git(repo, "status", "--porcelain", "--untracked-files=no")
+        dirty = _git(repo, "status", "--porcelain")      # untracked files count: a new conftest.py changes what runs
         return sha, dirty
 
     # ── rings ─────────────────────────────────────────────────────────────────
@@ -170,7 +171,9 @@ class GrailReleaseAgent(BasicAgent):
         py = os.path.expanduser("~/.brainstem/venv/bin/python")
         steps = [
             ("suite", [py, "-m", "pytest", "tests/", "-q", "-p", "no:cacheprovider"], rb),
-            ("installers", "for f in install.sh install.command; do [ -f \"$f\" ] && bash -n \"$f\" || exit 1; done", repo),
+            ("installers", "for f in *.sh *.command docs/*.sh docs/*.command tests/*.sh; do [ -f \"$f\" ] || continue; "
+                           "bash -n \"$f\" || exit 1; done", repo),
+            ("installer tests", f"PATH=\"{os.path.dirname(py)}:$PATH\" bash tests/test_installer.sh", repo),
         ]
         stress = os.path.join(rb, "tests", "test_card_drive_stress.py")
         if os.path.exists(stress):
@@ -246,10 +249,13 @@ class GrailReleaseAgent(BasicAgent):
         if not verdict:
             return False, "the report has no 'Verdict:' line"
         v = verdict.group(1).strip().strip("*_ ").lower()
-        if re.search(r"\b(but|as far as|except|if|once|after|close|almost|mostly|with)\b|,", v):
-            return False, f"report says: {verdict.group(1).strip()} (a qualified verdict is not a ready one)"
-        if v.startswith("ready") and "not ready" not in v:
+        # Ready means the word "ready" and nothing else, apart from naming the commit: any other word
+        # ("when", "unless", "pending", "(3 bugs below)") qualifies it, and a qualified verdict is not ready.
+        bare = re.sub(r"\b[0-9a-f]{7,40}\b|\b(for|at|on|of|commit|to|ship|release)\b|[\s.,!:;()\[\]`*_—–-]+", " ", v).split()
+        if bare == ["ready"]:
             return True, f"report {os.path.basename(review_report)}: {verdict.group(1).strip()}"
+        if "ready" in bare and "not" not in bare:
+            return False, f"report says: {verdict.group(1).strip()} (a qualified verdict is not a ready one)"
         return False, f"report says: {verdict.group(1).strip()}"
 
     def _ci(self, repo, pr="", sha="", **_):

@@ -146,3 +146,46 @@ def test_a_differently_spelled_file_that_is_the_same_file_is_never_overwritten(c
     assert r.status_code == 400 and "Weather_Agent.py" in r.get_json()["error"] and "Nothing was changed" in r.get_json()["error"]
     assert sorted(os.listdir(drive)) == ["Weather_Agent.py", "basic_agent.py"]
     assert b"mine" in (drive / "Weather_Agent.py").read_bytes()
+
+
+SCRUB_CASES = {
+    "saved to /Users/kw/Documents/a.txt": "saved to ~/Documents/a.txt",
+    "open C:\\Users\\kw\\x.txt": "open ~\\x.txt",
+    '{"path": "C:\\\\Users\\\\kw\\\\x"}': '{"path": "~\\\\x"}',
+    "\\\\wsl.localhost\\Ubuntu\\home\\kw\\notes.txt": "~\\notes.txt",
+    "\\\\wsl$\\Ubuntu\\home\\kw\\notes.txt": "~\\notes.txt",
+    '{"p": "\\\\\\\\wsl.localhost\\\\Ubuntu\\\\home\\\\kw\\\\n.txt"}': '{"p": "~\\\\n.txt"}',
+    "\\\\wsl$\\Ubuntu\\root\\.bashrc": "~\\.bashrc",
+    "/mnt/c/Users/kw/x": "~/x",
+    "/home/kw/x and /root/.ssh/id": "~/x and ~/.ssh/id",
+    "https://example.com/Users/123": "https://example.com/Users/123",
+    "\\\\server\\share\\home\\x": "\\\\server\\share\\home\\x",
+}
+
+
+def test_an_exported_chat_says_tilde_for_every_home_folder_the_notes_name():
+    """Runs the page's own scrubber (node on CI, JavaScriptCore on a Mac) over the cases the notes promise."""
+    import shutil, subprocess, sys, tempfile
+    from pathlib import Path
+    page = (Path(bs.__file__).parent / "index.html").read_text(encoding="utf-8")
+    start = page.index("const home = s =>")
+    fn = page[start:page.index(": s;", start) + 4]
+    body = fn + "\nfunction go(c) { return JSON.stringify(c.map(home)); }\n"
+    cases = list(SCRUB_CASES)
+    with tempfile.TemporaryDirectory() as tmp:
+        data = os.path.join(tmp, "cases.json")
+        with open(data, "w") as f:
+            json.dump(cases, f)
+        prog = os.path.join(tmp, "p.js")
+        if shutil.which("node"):
+            with open(prog, "w") as f:
+                f.write(body + "process.stdout.write(go(JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'))));")
+            r = subprocess.run(["node", prog, data], capture_output=True, text=True, timeout=60)
+        elif sys.platform == "darwin" and shutil.which("osascript"):
+            with open(prog, "w") as f:
+                f.write(body + "function run(argv) { return go(JSON.parse($.NSString.stringWithContentsOfFileEncodingError(argv[0], 4, null).js)); }")
+            r = subprocess.run(["osascript", "-l", "JavaScript", prog, data], capture_output=True, text=True, timeout=60)
+        else:
+            pytest.skip("no JavaScript engine here")
+    assert r.returncode == 0, r.stderr
+    assert dict(zip(cases, json.loads(r.stdout))) == SCRUB_CASES
