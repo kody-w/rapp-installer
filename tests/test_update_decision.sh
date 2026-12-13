@@ -403,6 +403,45 @@ check "says the edits are in git stash, and they are" \
     'has "Your edits to tracked files are saved in git stash" && git -C "$SRC" stash show -p | grep -q USER-SOUL-EDIT'
 show_log_on_fail "$f0"
 
+# ── 15b. A stale .git/index.lock, clean tree → fails before changing anything ──
+# The owner's real install had an empty index.lock 42 hours old. The merge and
+# every restore command fail on it, yet nothing changed: the check decides.
+echo "--- stale .git/index.lock, clean tree: fails, says nothing was changed and why ---"
+new_case staleLock
+f0=$FAIL
+git -C "$SRC" checkout --quiet -- rapp_brainstem/soul.md
+A="$(head_of)"
+publish_commit N >/dev/null
+LOCK="$(cd "$SRC/.git" && pwd)/index.lock"
+: > "$LOCK"
+BEFORE="$(snapshot)"
+run_installer
+check "the update fails, on git's lock" 'has "Update failed: fatal: Unable to create" || has "Update failed: error: Unable to create"'
+check "says nothing was changed (and is never called a mix)" \
+    'has "Nothing was changed — keeping your current install (v0.6.20, ${A:0:7})" && lacks "could not be put back" && lacks "a mix of the two versions"'
+check "names the lock file as the reason, and says when it can be removed" \
+    'has "Why: git'"'"'s lock file is there: $LOCK" && has "If no git program is running, it can be removed"'
+check "HEAD unchanged, install exactly as before" '[ "$(head_of)" = "$A" ] && [ "$(snapshot)" = "$BEFORE" ]'
+check "the lock is left for the owner, never removed by the installer" '[ -e "$LOCK" ]'
+check "launches the old commit, never claims success" 'has "STUB launch at $A" && lacks "Upgrade complete" && lacks "installed!"'
+show_log_on_fail "$f0"
+
+# ── 15c. A stale lock with tracked edits → stash fails first; same truth ──────
+echo "--- stale .git/index.lock, tracked edits: fails, nothing changed, reason named ---"
+new_case staleLockEdits
+f0=$FAIL
+A="$(head_of)"
+publish_commit O >/dev/null
+LOCK="$(cd "$SRC/.git" && pwd)/index.lock"
+: > "$LOCK"
+BEFORE="$(snapshot)"
+run_installer
+check "says the update failed and nothing was changed" \
+    'has "Update failed:" && has "Nothing was changed — keeping your current install (v0.6.20, ${A:0:7})"'
+check "names the lock file as the reason" 'has "Why: git'"'"'s lock file is there: $LOCK"'
+check "install exactly as before, edits in the tree, lock left" '[ "$(snapshot)" = "$BEFORE" ] && [ -e "$LOCK" ]'
+show_log_on_fail "$f0"
+
 # ── 16. Offline and VERSION missing → no crash, truthful, untouched ──────────
 echo "--- offline and VERSION missing: truthful, untouched, launched ---"
 new_case offnover

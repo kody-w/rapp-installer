@@ -372,14 +372,18 @@ maybe_refresh_soul() {
 # stashed only if there are any and given back afterwards.
 # On any failure the tree is put back exactly (HEAD, branch, tracked status,
 # stash) and checked before "Nothing was changed" is printed; if it cannot be
-# put back, that is said instead.
+# put back, that is said instead. The check decides, not the restore commands:
+# an update that failed before changing anything (say on a stale .git/index.lock,
+# where the restore commands fail too) is reported as "Nothing was changed".
 # Uses the caller's OLD_HEAD, TARGET_SHA, LOCAL_VER, VERSION_REPAIRED; sets
 # NEW_HEAD and UPDATE_FAILED.
 fast_forward_to_target() {
     local old_symref="" old_main="" main_touched=false before_status="" err=""
-    local stashed=false stash_before="" stash_after="" failed=false
+    local stashed=false stash_before="" stash_after="" failed=false start_main=""
 
     old_symref=$(git symbolic-ref -q HEAD 2>/dev/null) || old_symref=""
+    start_main=$(git rev-parse --verify --quiet refs/heads/main 2>/dev/null) || start_main=""
+    stash_before=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || stash_before=""
     if ! before_status=$(git status --porcelain --untracked-files=no 2>/dev/null); then
         err="git status failed"
         UPDATE_FAILED=true
@@ -391,7 +395,6 @@ fast_forward_to_target() {
 
     # 1. Set tracked edits aside, only if there are any.
     if [ -n "$before_status" ]; then
-        stash_before=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || stash_before=""
         if ! err=$(git stash --quiet 2>&1); then
             failed=true
             err=$(git_error_reason "$err"); [ -n "$err" ] || err="git stash failed"
@@ -520,26 +523,31 @@ fast_forward_to_target() {
     fi
 
     # 5. Failure: put everything back exactly as it was.
+    #    A restore command that fails is not the verdict: the check below compares
+    #    HEAD, branch, main, tracked status and stash with how they were before,
+    #    and decides. Only what that check cannot see (the user's own files set
+    #    aside, files this update wrote at new paths) counts on its own.
     UPDATE_FAILED=true
     echo -e "  ${RED}✗ Update failed: ${err}${NC}"
-    local restored=true now_head="" now_symref="" now_status="" now_stash="" now_main=""
+    local unseen_ok=true reset_ok=true now_head="" now_symref="" now_status="" now_stash="" now_main=""
     if [ -z "$old_symref" ]; then
-        git update-ref --no-deref HEAD "$OLD_HEAD" >/dev/null 2>&1 || restored=false
+        git update-ref --no-deref HEAD "$OLD_HEAD" >/dev/null 2>&1 || true
         if [ "$main_touched" = true ]; then
             if [ -n "$old_main" ]; then
-                git update-ref refs/heads/main "$old_main" >/dev/null 2>&1 || restored=false
+                git update-ref refs/heads/main "$old_main" >/dev/null 2>&1 || true
             elif git rev-parse --verify --quiet refs/heads/main >/dev/null 2>&1; then
-                git update-ref -d refs/heads/main >/dev/null 2>&1 || restored=false
+                git update-ref -d refs/heads/main >/dev/null 2>&1 || true
             fi
         fi
     fi
     # A hard reset is safe only while the tracked edits are in the stash (or there
     # were none). If the stash itself saved nothing, git never touched the tree.
     if [ "$stashed" = true ] || [ -z "$before_status" ]; then
-        git reset --quiet --hard "$OLD_HEAD" >/dev/null 2>&1 || restored=false
+        git reset --quiet --hard "$OLD_HEAD" >/dev/null 2>&1 || reset_ok=false
     fi
-    if [ "$restored" = true ] && [ "$stashed" = true ]; then
-        git stash pop --index --quiet >/dev/null 2>&1 || restored=false
+    # The edits go back only onto a tree that was reset.
+    if [ "$reset_ok" = true ] && [ "$stashed" = true ]; then
+        git stash pop --index --quiet >/dev/null 2>&1 || true
     fi
     # Files the failed update wrote at paths it adds are not in OLD_HEAD, so the
     # reset leaves them; nothing was there before (a file of the user's there was
@@ -552,32 +560,32 @@ fast_forward_to_target() {
             if [ "$ignorecase" = true ] && grep -Fxq -- "$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')" <<< "$tracked_lc"; then
                 continue
             fi
-            rm -rf "$p" 2>/dev/null || restored=false
+            rm -rf "$p" 2>/dev/null || unseen_ok=false
         done <<< "$added"
     fi
     local back_failed=false
     for p in "${moved[@]}"; do
         if ! { mkdir -p "$(dirname "$p")" && mv "$aside/$p" "$p"; }; then
             back_failed=true
-            restored=false
+            unseen_ok=false
         fi
-        [ -e "$p" ] || [ -L "$p" ] || restored=false
+        [ -e "$p" ] || [ -L "$p" ] || unseen_ok=false
     done
     if [ -n "$aside" ] && [ "$back_failed" != true ]; then rm -rf "$aside"; fi
 
-    # Check it, rather than assume it.
+    # Check it, rather than assume it. This decides the verdict for git's state.
+    local restored=true
     now_head=$(git rev-parse --verify --quiet HEAD 2>/dev/null) || now_head=""
     now_symref=$(git symbolic-ref -q HEAD 2>/dev/null) || now_symref=""
     now_status=$(git status --porcelain --untracked-files=no 2>/dev/null) || now_status="(git status failed)"
     now_stash=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || now_stash=""
+    now_main=$(git rev-parse --verify --quiet refs/heads/main 2>/dev/null) || now_main=""
     [ "$now_head" = "$OLD_HEAD" ] || restored=false
     [ "$now_symref" = "$old_symref" ] || restored=false
+    [ "$now_main" = "$start_main" ] || restored=false
     [ "$now_status" = "$before_status" ] || restored=false
-    if [ "$stashed" = true ] && [ "$now_stash" != "$stash_before" ]; then restored=false; fi
-    if [ "$main_touched" = true ]; then
-        now_main=$(git rev-parse --verify --quiet refs/heads/main 2>/dev/null) || now_main=""
-        [ "$now_main" = "$old_main" ] || restored=false
-    fi
+    [ "$now_stash" = "$stash_before" ] || restored=false
+    [ "$unseen_ok" = true ] || restored=false
     NEW_HEAD="$now_head"
 
     if [ "$restored" = true ]; then
@@ -598,7 +606,23 @@ fast_forward_to_target() {
         fi
         echo -e "  ${RED}  See it with: cd ~/.brainstem/src && git status${NC}"
     fi
+    say_git_lock
     return 1
+}
+
+# When git's index lock is there, say why the update failed in plain words:
+# another git program is running, or one stopped and left its lock behind.
+# The lock is never removed here; whether a git program is running is the
+# user's to check.
+say_git_lock() {
+    local lock=""
+    lock=$(git rev-parse --git-path index.lock 2>/dev/null) || lock=""
+    [ -n "$lock" ] || lock=".git/index.lock"
+    case "$lock" in /*) ;; *) lock="$(pwd)/$lock" ;; esac
+    [ -e "$lock" ] || return 0
+    echo -e "  ${YELLOW}⚠${NC} Why: git's lock file is there: ${lock}"
+    echo -e "    It is left behind when a git program stops part-way. If no git program is running, it can be removed (rm \"${lock}\") and the installer run again."
+    return 0
 }
 
 install_brainstem() {

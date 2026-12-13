@@ -628,6 +628,8 @@ function Update-ToTarget {
     $oldMain = ""
 
     $oldSymref = Get-GitValue @("symbolic-ref", "-q", "HEAD")
+    $startMain = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/heads/main")
+    $stashBefore = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/stash")
     $st = Invoke-GitOut @("status", "--porcelain", "--untracked-files=no")
     if (-not $st.Ok) {
         $script:UpdateFailed = $true
@@ -639,7 +641,6 @@ function Update-ToTarget {
 
     # 1. Set tracked edits aside, only if there are any.
     if ($beforeStatus) {
-        $stashBefore = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/stash")
         $r = Invoke-Git @("stash", "--quiet")
         if (-not $r.Ok) {
             $failed = $true
@@ -792,26 +793,32 @@ function Update-ToTarget {
     }
 
     # 5. Failure: put everything back exactly as it was.
+    #    A restore command that fails is not the verdict: the check below compares
+    #    HEAD, branch, main, tracked status and stash with how they were before,
+    #    and decides. Only what that check cannot see (the user's own files set
+    #    aside, files this update wrote at new paths) counts on its own.
     $script:UpdateFailed = $true
     Write-Host "  [X] Update failed: $reason" -ForegroundColor Red
-    $restored = $true
+    $unseenOk = $true
+    $resetOk = $true
     if (-not $oldSymref) {
-        if (-not (Invoke-Git @("update-ref", "--no-deref", "HEAD", $OldHead)).Ok) { $restored = $false }
+        Invoke-Git @("update-ref", "--no-deref", "HEAD", $OldHead) | Out-Null
         if ($mainTouched) {
             if ($oldMain) {
-                if (-not (Invoke-Git @("update-ref", "refs/heads/main", $oldMain)).Ok) { $restored = $false }
+                Invoke-Git @("update-ref", "refs/heads/main", $oldMain) | Out-Null
             } elseif (Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/heads/main")) {
-                if (-not (Invoke-Git @("update-ref", "-d", "refs/heads/main")).Ok) { $restored = $false }
+                Invoke-Git @("update-ref", "-d", "refs/heads/main") | Out-Null
             }
         }
     }
     # A hard reset is safe only while the tracked edits are in the stash (or there
     # were none). If the stash itself saved nothing, git never touched the tree.
     if ($stashed -or (-not $beforeStatus)) {
-        if (-not (Invoke-Git @("reset", "--quiet", "--hard", $OldHead)).Ok) { $restored = $false }
+        if (-not (Invoke-Git @("reset", "--quiet", "--hard", $OldHead)).Ok) { $resetOk = $false }
     }
-    if ($restored -and $stashed) {
-        if (-not (Invoke-Git @("stash", "pop", "--index", "--quiet")).Ok) { $restored = $false }
+    # The edits go back only onto a tree that was reset.
+    if ($resetOk -and $stashed) {
+        Invoke-Git @("stash", "pop", "--index", "--quiet") | Out-Null
     }
     # Files the failed update wrote at paths it adds are not in OldHead, so the
     # reset leaves them; nothing was there before (a file of the user's there was
@@ -822,7 +829,7 @@ function Update-ToTarget {
             if (-not (Test-Path -LiteralPath $full)) { continue }
             if ((Invoke-Git @("ls-files", "--error-unmatch", $p)).Ok) { continue }
             if ($ignoreCase -and $trackedOld.ContainsKey($p.ToLowerInvariant())) { continue }
-            try { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop } catch { $restored = $false }
+            try { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop } catch { $unseenOk = $false }
         }
     }
     $backFailed = $false
@@ -833,25 +840,25 @@ function Update-ToTarget {
             Move-Item -LiteralPath (Join-Path $aside $p) -Destination $full -Force -ErrorAction Stop
         } catch {
             $backFailed = $true
-            $restored = $false
+            $unseenOk = $false
         }
-        if (-not (Test-Path -LiteralPath $full)) { $restored = $false }
+        if (-not (Test-Path -LiteralPath $full)) { $unseenOk = $false }
     }
     if ($aside -and (-not $backFailed)) { Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue }
 
-    # Check it, rather than assume it.
+    # Check it, rather than assume it. This decides the verdict for git's state.
+    $restored = $true
     $nowHead = Get-GitValue @("rev-parse", "--verify", "--quiet", "HEAD")
     $nowSymref = Get-GitValue @("symbolic-ref", "-q", "HEAD")
     $nowSt = Invoke-GitOut @("status", "--porcelain", "--untracked-files=no")
     $nowStash = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/stash")
+    $nowMain = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/heads/main")
     if ($nowHead -ne $OldHead) { $restored = $false }
     if ($nowSymref -ne $oldSymref) { $restored = $false }
+    if ($nowMain -ne $startMain) { $restored = $false }
     if ((-not $nowSt.Ok) -or ($nowSt.Text -cne $beforeStatus)) { $restored = $false }
-    if ($stashed -and ($nowStash -ne $stashBefore)) { $restored = $false }
-    if ($mainTouched) {
-        $nowMain = Get-GitValue @("rev-parse", "--verify", "--quiet", "refs/heads/main")
-        if ($nowMain -ne $oldMain) { $restored = $false }
-    }
+    if ($nowStash -ne $stashBefore) { $restored = $false }
+    if (-not $unseenOk) { $restored = $false }
     $script:NewHead = $nowHead
 
     if ($restored) {
@@ -872,7 +879,22 @@ function Update-ToTarget {
         }
         Write-Host "      See it with: git status (in $src)" -ForegroundColor Red
     }
+    Write-GitLockReason
     return $false
+}
+
+# When git's index lock is there, say why the update failed in plain words:
+# another git program is running, or one stopped and left its lock behind.
+# The lock is never removed here; whether a git program is running is the
+# user's to check.
+function Write-GitLockReason {
+    $src = "$BRAINSTEM_HOME\src"
+    $lock = Get-GitValue @("rev-parse", "--git-path", "index.lock")
+    if (-not $lock) { $lock = ".git/index.lock" }
+    if (-not [System.IO.Path]::IsPathRooted($lock)) { $lock = Join-Path $src $lock }
+    if (-not (Test-Path -LiteralPath $lock)) { return }
+    Write-Host "  [!] Why: git's lock file is there: $lock" -ForegroundColor Yellow
+    Write-Host "      It is left behind when a git program stops part-way. If no git program is running, it can be removed (Remove-Item `"$lock`") and the installer run again." -ForegroundColor Yellow
 }
 
 function Install-Brainstem {
