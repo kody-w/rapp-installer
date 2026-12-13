@@ -659,10 +659,16 @@ function Update-ToTarget {
     #     (say an agent of theirs with the name of one this release now ships)
     #     would make git refuse the update on every run. Set each one aside,
     #     outside src; it is put back afterwards, whatever happens.
+    #     On a case-insensitive filesystem (core.ignorecase: NTFS, macOS) a path the
+    #     target adds can be a file git tracks under another case, a case-only
+    #     rename. That is git's to handle, never set aside as the user's, so any
+    #     path tracked at OldHead (ignoring case there) is skipped.
     $added = @()
     $moved = @()
     $aside = ""
     $mergeRan = $false
+    $ignoreCase = $false
+    $trackedOld = @{}
     if (-not $failed) {
         $d = Invoke-GitOut @("-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", "--diff-filter=A", $OldHead, $Target)
         if ($d.Ok) {
@@ -672,10 +678,21 @@ function Update-ToTarget {
             $reason = "git diff failed"
         }
     }
+    if ((-not $failed) -and ($added.Count -gt 0) -and ((Get-GitValue @("config", "--bool", "core.ignorecase")) -eq "true")) {
+        $ignoreCase = $true
+        $t = Invoke-GitOut @("-c", "core.quotepath=off", "ls-tree", "-r", "--name-only", $OldHead)
+        if ($t.Ok) {
+            foreach ($n in ($t.Text -split "`n")) { if ($n) { $trackedOld[$n.ToLowerInvariant()] = $true } }
+        } else {
+            $failed = $true
+            $reason = "git ls-tree failed"
+        }
+    }
     if (-not $failed) {
         foreach ($p in $added) {
             $full = Join-Path $src $p
             if (-not (Test-Path -LiteralPath $full)) { continue }
+            if ($ignoreCase -and $trackedOld.ContainsKey($p.ToLowerInvariant())) { continue }
             try {
                 if (-not $aside) {
                     $aside = Join-Path $env:TEMP ("brainstem-aside-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -738,8 +755,8 @@ function Update-ToTarget {
                     $cleaned = (Invoke-Git @("reset", "--quiet", "--hard", "HEAD")).Ok
                 }
                 if ($cleaned) {
-                    Write-Host "  [!] Your edits to tracked files clash with this update, so they were not re-applied." -ForegroundColor Yellow
-                    Write-Host "      They are saved in git stash (in $src run: git stash list); your soul, .env and custom agents are restored below." -ForegroundColor Yellow
+                    Write-Host "  [!] Your edits to tracked files clash with this update, so none of them was re-applied: this release's copies are used." -ForegroundColor Yellow
+                    Write-Host "      All of them are saved in git stash (in $src run: git stash list); your soul, .env and custom agents are restored below." -ForegroundColor Yellow
                 } else {
                     Write-Host "  [!] Re-applying your edits to tracked files failed part-way." -ForegroundColor Yellow
                     Write-Host "      Check them in $src with: git status, and git stash list" -ForegroundColor Yellow
@@ -804,6 +821,7 @@ function Update-ToTarget {
             $full = Join-Path $src $p
             if (-not (Test-Path -LiteralPath $full)) { continue }
             if ((Invoke-Git @("ls-files", "--error-unmatch", $p)).Ok) { continue }
+            if ($ignoreCase -and $trackedOld.ContainsKey($p.ToLowerInvariant())) { continue }
             try { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop } catch { $restored = $false }
         }
     }

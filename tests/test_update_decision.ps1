@@ -499,6 +499,33 @@ Check "nothing left set aside; never claims success" {
 }
 Show-LogOnFail $f0
 
+# -- 14. The release renames a shipped agent by case only: git's own rename ---
+Write-Host "--- the release renames a shipped agent by case only: updated, never called the user's ---"
+New-Case 'caserename'
+$f0 = $script:FAIL
+Write-Text (Join-Path $script:UP 'rapp_brainstem\agents\Hacker_News_agent.py') "class HN: pass  # v1`n"
+G @('-C', $script:UP, 'add', '-A') | Out-Null
+G @('-C', $script:UP, 'commit', '--quiet', '-m', 'ship Hacker_News_agent.py') | Out-Null
+G @('-C', $script:UP, 'push', '--quiet', $script:BARE, 'main') | Out-Null
+Gs @('fetch', '--quiet', 'origin') | Out-Null
+Gs @('merge', '--quiet', '--ff-only', 'origin/main') | Out-Null
+G @('-C', $script:UP, 'rm', '--quiet', '--cached', 'rapp_brainstem/agents/Hacker_News_agent.py') | Out-Null
+Remove-Item (Join-Path $script:UP 'rapp_brainstem\agents\Hacker_News_agent.py')
+Write-Text (Join-Path $script:UP 'rapp_brainstem\agents\hacker_news_agent.py') "class HN: pass  # v2 FIXED`n"
+G @('-C', $script:UP, 'add', '-A') | Out-Null
+G @('-C', $script:UP, 'commit', '--quiet', '-m', 'rename to hacker_news_agent.py, by case only') | Out-Null
+G @('-C', $script:UP, 'push', '--quiet', $script:BARE, 'main') | Out-Null
+$R = G @('-C', $script:UP, 'rev-parse', 'HEAD')
+Run-Installer
+Check "precondition: the clone has core.ignorecase=true" { (Gs @('config', '--bool', 'core.ignorecase')) -eq 'true' }
+Check "the update lands" { ((Head-Of) -eq $R) -and (Has "[OK] Upgrade complete: ") -and (Lacks "Update failed") }
+Check "the release's new copy is on disk" {
+    ((Read-Text (SrcFile 'agents\hacker_news_agent.py')).Contains('v2 FIXED')) -and ((Gs @('status', '--porcelain', '--untracked-files=no', '--', 'rapp_brainstem/agents')) -eq '')
+}
+Check "never calls the shipped file the user's own" { Lacks "Kept your own" }
+Check-UpgradeClaim
+Show-LogOnFail $f0
+
 } catch {
     $script:FAIL++
     Write-Host "  [FAIL] test harness error: $($_.Exception.Message)"

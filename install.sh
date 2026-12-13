@@ -409,7 +409,11 @@ fast_forward_to_target() {
     #     adds — say an agent of theirs with the name of one this release now
     #     ships — would make git refuse the update on every run. Set each one
     #     aside, outside src; it is put back afterwards, whatever happens.
-    local added="" aside="" p="" merge_ran=false
+    #     On a case-insensitive filesystem (core.ignorecase: macOS, Windows) a
+    #     path the target adds can be a file git tracks under another case — a
+    #     case-only rename. That is git's to handle, never set aside as the
+    #     user's, so any path tracked at OLD_HEAD (ignoring case there) is skipped.
+    local added="" aside="" p="" merge_ran=false ignorecase=false tracked_lc=""
     local moved=()
     if [ "$failed" != true ]; then
         if ! added=$(git -c core.quotepath=off diff --name-only --no-renames --diff-filter=A "$OLD_HEAD" "$TARGET_SHA" 2>/dev/null); then
@@ -417,10 +421,22 @@ fast_forward_to_target() {
             err="git diff failed"
         fi
     fi
+    if [ "$failed" != true ] && [ -n "$added" ] && [ "$(git config --bool core.ignorecase 2>/dev/null)" = true ]; then
+        ignorecase=true
+        if tracked_lc=$(git -c core.quotepath=off ls-tree -r --name-only "$OLD_HEAD" 2>/dev/null); then
+            tracked_lc=$(printf '%s\n' "$tracked_lc" | tr '[:upper:]' '[:lower:]')
+        else
+            failed=true
+            err="git ls-tree failed"
+        fi
+    fi
     if [ "$failed" != true ] && [ -n "$added" ]; then
         while IFS= read -r p; do
             [ -n "$p" ] || continue
             [ -e "$p" ] || [ -L "$p" ] || continue
+            if [ "$ignorecase" = true ] && grep -Fxq -- "$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')" <<< "$tracked_lc"; then
+                continue
+            fi
             if [ -z "$aside" ] && ! aside=$(mktemp -d "${TMPDIR:-/tmp}/brainstem-aside-XXXXXX" 2>/dev/null); then
                 aside=""
                 failed=true
@@ -477,8 +493,8 @@ fast_forward_to_target() {
             local stash_now=""
             stash_now=$(git rev-parse --verify --quiet refs/stash 2>/dev/null) || stash_now=""
             if [ "$stash_now" = "$stash_after" ] && git reset --quiet --hard HEAD >/dev/null 2>&1; then
-                echo -e "  ${YELLOW}⚠${NC} Your edits to tracked files clash with this update, so they were not re-applied."
-                echo -e "    They are saved in git stash (cd ~/.brainstem/src && git stash list); your soul, .env and custom agents are restored below."
+                echo -e "  ${YELLOW}⚠${NC} Your edits to tracked files clash with this update, so none of them was re-applied: this release's copies are used."
+                echo -e "    All of them are saved in git stash (cd ~/.brainstem/src && git stash list); your soul, .env and custom agents are restored below."
             else
                 echo -e "  ${YELLOW}⚠${NC} Re-applying your edits to tracked files failed part-way."
                 echo -e "    Check ~/.brainstem/src with git status and git stash list."
@@ -533,6 +549,9 @@ fast_forward_to_target() {
             [ -n "$p" ] || continue
             [ -e "$p" ] || [ -L "$p" ] || continue
             git ls-files --error-unmatch -- "$p" >/dev/null 2>&1 && continue
+            if [ "$ignorecase" = true ] && grep -Fxq -- "$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')" <<< "$tracked_lc"; then
+                continue
+            fi
             rm -rf "$p" 2>/dev/null || restored=false
         done <<< "$added"
     fi
@@ -719,20 +738,28 @@ install_brainstem() {
                 # otherwise bundled agents (context_memory, manage_memory, hacker_news)
                 # get reverted to the backed-up copies on every upgrade (issue #2), so
                 # bundled-agent fixes never reach existing users.
-                local SHIPPED=""
+                # On a case-insensitive filesystem (core.ignorecase) names are
+                # compared ignoring case, as the filesystem does: a backed-up
+                # Hacker_News_agent.py IS a shipped hacker_news_agent.py there (a
+                # case-only rename), and copying it would overwrite the release's.
+                local SHIPPED="" FOLD_CASE=false
+                [ "$(git -C "$BRAINSTEM_HOME/src" config --bool core.ignorecase 2>/dev/null)" = true ] && FOLD_CASE=true
                 for shipped_file in "$AGENTS_DIR"/*.py; do
                     [ -f "$shipped_file" ] || continue
                     SHIPPED="$SHIPPED $(basename "$shipped_file")"
                 done
+                [ "$FOLD_CASE" = true ] && SHIPPED=$(printf '%s' "$SHIPPED" | tr '[:upper:]' '[:lower:]')
                 for agent_file in "$BACKUP/agents"/*.py; do
                     [ -f "$agent_file" ] || continue
-                    local fname=$(basename "$agent_file")
+                    local fname=$(basename "$agent_file") fkey=""
                     # Skip core agents that the repo manages
                     case "$fname" in
                         basic_agent.py|__init__.py) continue ;;
                     esac
                     # Skip anything shipped in the fresh checkout (bundled agents)
-                    case " $SHIPPED " in *" $fname "*) continue ;; esac
+                    fkey="$fname"
+                    [ "$FOLD_CASE" = true ] && fkey=$(printf '%s' "$fname" | tr '[:upper:]' '[:lower:]')
+                    case " $SHIPPED " in *" $fkey "*) continue ;; esac
                     # Genuinely user-added agent — keep it
                     cp "$agent_file" "$AGENTS_DIR/$fname"
                 done

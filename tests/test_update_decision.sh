@@ -361,7 +361,7 @@ K="$(publish_commit K)"
 run_installer
 check "HEAD is origin/main and its code runs (no conflict markers)" \
     '[ "$(head_of)" = "$K" ] && grep -q "brainstem K" "$SRC/rapp_brainstem/brainstem.py" && ! grep -q "<<<<<<<" "$SRC/rapp_brainstem/brainstem.py"'
-check "says the edits clash and are in git stash" 'has "clash with this update" && has "git stash list"'
+check "says the edits clash, none was re-applied, all are in git stash" 'has "clash with this update, so none of them was re-applied" && has "All of them are saved in git stash" && has "git stash list"'
 check "the edit is in the stash" '[ "$(git -C "$SRC" stash list | wc -l | tr -d " ")" = 1 ] && git -C "$SRC" stash show -p | grep -q MY-CLASHING-EDIT'
 check "soul.md edit and .env survived" 'grep -q USER-SOUL-EDIT "$SRC/rapp_brainstem/soul.md" && grep -q USER-ENV "$SRC/rapp_brainstem/.env"'
 check "reports the upgrade (HEAD is the target)" 'has "Upgrade complete: v0.6.20 (${K:0:7})" && lacks "Update failed"'
@@ -474,6 +474,35 @@ check "names follow an 'error: ... following ...:' line, three at most" \
     '[ "$( (source "$LIB"; git_error_reason "$(printf "error: The following untracked working tree files would be overwritten by merge:\n\ta/x.py\n\ta/y.py\n\ta/z.py\n\ta/w.py\nPlease move or remove them before you merge.\nAborting")") )" = "error: The following untracked working tree files would be overwritten by merge: a/x.py, a/y.py, a/z.py (and 1 more)" ]'
 check "a plain fatal: line is unchanged" \
     '[ "$( (source "$LIB"; git_error_reason "$(printf "fatal: repository not found\nmore")") )" = "fatal: repository not found" ]'
+
+# ── 20. A release renames a shipped file by case only → git's own rename ─────
+echo "--- the release renames a shipped agent by case only: updated, never called the user's ---"
+new_case caserename
+f0=$FAIL
+printf 'class HN: pass  # v1\n' > "$UP/rapp_brainstem/agents/Hacker_News_agent.py"
+git -C "$UP" add -A
+git -C "$UP" commit --quiet -m "ship Hacker_News_agent.py"
+git -C "$UP" push --quiet "$BARE" main
+git -C "$SRC" fetch --quiet origin
+git -C "$SRC" merge --quiet --ff-only origin/main
+git -C "$UP" rm --quiet --cached rapp_brainstem/agents/Hacker_News_agent.py
+rm "$UP/rapp_brainstem/agents/Hacker_News_agent.py"
+printf 'class HN: pass  # v2 FIXED\n' > "$UP/rapp_brainstem/agents/hacker_news_agent.py"
+git -C "$UP" add -A
+git -C "$UP" commit --quiet -m "rename to hacker_news_agent.py, by case only"
+git -C "$UP" push --quiet "$BARE" main
+R="$(git -C "$UP" rev-parse HEAD)"
+if [ "$(git -C "$SRC" config --bool core.ignorecase)" != true ]; then
+    echo "  - skipped: this filesystem is case-sensitive (core.ignorecase is not true), so a case-only rename cannot collide here"
+else
+    run_installer
+    check "precondition: the clone has core.ignorecase=true" '[ "$(git -C "$SRC" config --bool core.ignorecase)" = true ]'
+    check "the update lands" '[ "$(head_of)" = "$R" ] && has "Upgrade complete: v0.6.20 (${R:0:7})" && lacks "Update failed"'
+    check "the release's new copy is on disk" \
+        'grep -q "v2 FIXED" "$SRC/rapp_brainstem/agents/hacker_news_agent.py" && [ -z "$(git -C "$SRC" status --porcelain --untracked-files=no -- rapp_brainstem/agents)" ]'
+    check "never calls the shipped file the user's own" 'lacks "Kept your own"'
+fi
+show_log_on_fail "$f0"
 
 # ── 9. Launch never changes code ─────────────────────────────────────────────
 echo "--- launch has no update of its own ---"
